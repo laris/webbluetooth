@@ -197,7 +197,7 @@ pub(crate) fn poll_results(operation: &ComPtr) -> Option<ComPtr> {
             crate::com::succeeded(f(op.as_raw(), &mut s)).then_some(s)
         }
     };
-    for _ in 0..500 {
+    for _ in 0..1500 {
         match status(operation) {
             Some(ASYNC_COMPLETED) => {
                 let mut value: *mut std::ffi::c_void = std::ptr::null_mut();
