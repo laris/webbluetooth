@@ -950,50 +950,54 @@ impl Inner {
                 return None;
             }
         };
-        let di_statics = match ble::statics(
+        let statics = ble::statics(
             classes::DEVICE_INFORMATION,
             interfaces::I_DEVICE_INFORMATION_STATICS,
-        ) {
-            Some(s) => s,
-            None => {
-                tracing::warn!("p2p-patch: di statics MISSING");
-                return None;
-            }
-        };
-        tracing::warn!("p2p-patch: statics ok");
-        let operation = {
-            let sel = match winrt::WinRtString::new(&selector) {
-                Some(s) => s,
-                None => return None,
+        )?;
+        // DeviceInformation enumeration needs an apartment message pump: its
+        // completion fires on a pool thread, and inside a tokio worker (no
+        // pump) the send loses the race to task shutdown — await_operation
+        // then reports Aborted (proven live). Poll synchronously instead, as
+        // p2p-node's probes do.
+        let operation = invoke_async(&statics, slots::idevice_information_statics::FIND_ALL_ASYNC)?;
+        loop {
+            const E_ABORT: i32 = 0x80004004u32 as i32;
+            let status = unsafe {
+                let f: unsafe extern "system" fn(*mut std::ffi::c_void, *mut i32) -> i32 =
+                    operation.method(slots::iasync_info::STATUS);
+                let mut s = 0i32;
+                let hr = f(operation.as_raw(), &mut s);
+                if crate::com::succeeded(hr) {
+                    Some(s)
+                } else {
+                    None
+                }
             };
-            let mut operation: *mut std::ffi::c_void = std::ptr::null_mut();
-            let hr = unsafe {
+            match status {
+                Some(0) | Some(1) => std::thread::sleep(std::time::Duration::from_millis(20)),
+                Some(3) => break,
+                other => {
+                    tracing::warn!(?other, "p2p-patch: findall poll terminal");
+                    return None;
+                }
+            }
+        }
+        let found = {
+            let mut value: *mut std::ffi::c_void = std::ptr::null_mut();
+            let ok = unsafe {
                 let f: unsafe extern "system" fn(
                     *mut std::ffi::c_void,
-                    winrt::HString,
                     *mut *mut std::ffi::c_void,
-                ) -> i32 =
-                    di_statics.method(slots::idevice_information_statics::FIND_ALL_ASYNC_AQS_FILTER);
-                f(di_statics.as_raw(), sel.as_raw(), &mut operation)
+                ) -> i32 = operation.method(slots::iasync_operation::GET_RESULTS);
+                crate::com::succeeded(f(operation.as_raw(), &mut value))
             };
-            if !crate::com::succeeded(hr) {
-                tracing::warn!(hr, "p2p-patch: FindAllAsync(selector) refused");
+            if !ok || value.is_null() {
+                tracing::warn!("p2p-patch: findall GetResults empty");
                 return None;
             }
-            match unsafe { ComPtr::adopt(operation) } {
-                Some(op) => op,
+            match unsafe { ComPtr::adopt(value) } {
+                Some(c) => c,
                 None => return None,
-            }
-        };
-        tracing::warn!("p2p-patch: findall invoked");
-        let found = match self
-            .await_operation(operation, device_information_collection())
-            .await
-        {
-            Ok(f) => f,
-            Err(e) => {
-                tracing::warn!(?e, "p2p-patch: findall FAILED");
-                return None;
             }
         };
         tracing::warn!("p2p-patch: findall awaited");
