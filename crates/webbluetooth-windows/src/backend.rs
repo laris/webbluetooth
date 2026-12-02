@@ -160,6 +160,9 @@ pub struct Inner {
     selected: Mutex<Option<String>>,
     /// `GattSession.MaxPduSize` per device, read once when the link comes up.
     pdu_sizes: Mutex<HashMap<String, u16>>,
+    /// GattSessions opened for adopted attachments; releasing one drops the
+    /// ATT link, so they live as long as the registry entry.
+    gatt_sessions: Mutex<HashMap<String, ComPtr>>,
 }
 
 #[cfg(all(feature = "classic", target_os = "windows"))]
@@ -300,6 +303,7 @@ impl Inner {
             self_ref: weak.clone(),
             selected: Mutex::new(None),
             pdu_sizes: Mutex::new(HashMap::new()),
+            gatt_sessions: Mutex::new(HashMap::new()),
         })
     }
 
@@ -958,6 +962,17 @@ impl Inner {
             .and_then(|mut map| map.remove(&id.to_uppercase()))
         {
             tracing::warn!(id, n = services.len(), "p2p-patch: adopting registered LE attachment");
+            // Open a real GattSession for the adopted handle. Without one the
+            // link has no owner (WinRT keeps it only while a session or service
+            // reference lives) and every later ATT call on those handles hangs —
+            // proven live: characteristic discovery polled Started forever until
+            // the session existed. Synchronous best-effort: FromDeviceIdAsync is
+            // invoked via GetResults after a raw status poll would itself be an
+            // async op, so instead we arm it through await_operation BEFORE the
+            // registry marks anything connected.
+            if let Err(e) = self.ensure_gatt_session(id, &device).await {
+                tracing::warn!(id, %e, "p2p-patch: session open failed; attachment may hang");
+            }
             self.attach_services_changed_handler(id, &device);
             self.devices.update(id, |d| {
                 d.connected = true;
@@ -1058,6 +1073,61 @@ impl Inner {
             .lock()
             .unwrap()
             .insert(id, handler);
+    }
+
+    /// `GattSession.FromDeviceIdAsync` for an attached device, held per-device
+    /// so the ATT link survives (see [`Inner::connect`]'s adoption path).
+    async fn ensure_gatt_session(&self, id: &str, device: &ComPtr) -> Result<()> {
+        let device4 = device
+            .cast(interfaces::I_BLUETOOTH_LE_DEVICE4)
+            .ok_or_else(|| Error::Network("device lacks IBluetoothLEDevice4".into()))?;
+        let device_id = ble::get_object(&device4, slots::ibluetooth_ledevice4::BLUETOOTH_DEVICE_ID)
+            .ok_or_else(|| Error::Network("no BluetoothDeviceId".into()))?;
+        let statics = ble::statics(classes::GATT_SESSION, interfaces::I_GATT_SESSION_STATICS)
+            .ok_or(Error::NotAvailable(Availability::Unsupported))?;
+        let operation = {
+            let mut operation: *mut std::ffi::c_void = std::ptr::null_mut();
+            let hr = unsafe {
+                let f: unsafe extern "system" fn(
+                    *mut std::ffi::c_void,
+                    *mut std::ffi::c_void,
+                    *mut *mut std::ffi::c_void,
+                ) -> i32 = statics.method(slots::igatt_session_statics::FROM_DEVICE_ID_ASYNC);
+                f(statics.as_raw(), device_id.as_raw(), &mut operation)
+            };
+            (crate::com::succeeded(hr))
+                .then(|| unsafe { ComPtr::adopt(operation) })
+                .flatten()
+        }
+        .ok_or_else(|| Error::Network("GattSession.FromDeviceIdAsync was refused".into()))?;
+        // Handler delivery is unreliable at this point in the lifecycle too;
+        // poll first, await second.
+        let session = match poll_results(&operation) {
+            Some(s) => s,
+            None => self
+                .await_operation(operation, class_signature(classes::GATT_SESSION))
+                .await?,
+        };
+        // Keep the session alive with the device: releasing it lets Windows
+        // tear the link down between ATT calls.
+        self.gatt_sessions
+            .lock()
+            .unwrap()
+            .insert(id.to_owned(), session.clone());
+        // MaintainConnection = true asks WinRT to hold the physical link even
+        // when idle; without it Apple-side rapportd drops us inside ~a minute.
+        // WindowsRuntimeBoolean true is 1.
+        let _ = unsafe {
+            let f: unsafe extern "system" fn(*mut std::ffi::c_void, i32) -> i32 =
+                session.method(slots::igatt_session::SET_MAINTAIN_CONNECTION);
+            f(session.as_raw(), 1)
+        };
+        let size = ble::get_u16(&session, slots::igatt_session::MAX_PDU_SIZE);
+        if let Some(size) = size {
+            self.pdu_sizes.lock().unwrap().insert(id.to_owned(), size);
+        }
+        tracing::warn!(id, ?size, "p2p-patch: gatt session open");
+        Ok(())
     }
 
     /// `GetGattServicesAsync`, unwrapped into `(uuid, service)` pairs.
