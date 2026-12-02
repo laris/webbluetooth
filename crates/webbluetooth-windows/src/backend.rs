@@ -170,6 +170,50 @@ impl Inner {
     }
 }
 
+/// Block an `IAsyncOperation<BluetoothLEDevice>` to completion by polling its
+/// status slot, returning the result via `GetResults`.
+///
+/// The last-resort wait for operations created inside a connect: their
+/// completion handlers are not delivered there (see
+/// [`Inner::connect_via_le_records`]), but the runtime still runs them — with
+/// no apartment to marshal to, the work completes on the thread that polls.
+fn poll_completion(operation: &ComPtr) -> Option<ComPtr> {
+    for _ in 0..500 {
+        let status = unsafe {
+            let f: unsafe extern "system" fn(*mut std::ffi::c_void, *mut i32) -> i32 =
+                operation.method(slots::iasync_info::STATUS);
+            let mut s = 0i32;
+            if crate::com::succeeded(f(operation.as_raw(), &mut s)) {
+                Some(s)
+            } else {
+                None
+            }
+        };
+        match status {
+            Some(0) | Some(1) => std::thread::sleep(std::time::Duration::from_millis(20)),
+            Some(3) => {
+                return {
+                    let mut value: *mut std::ffi::c_void = std::ptr::null_mut();
+                    let ok = unsafe {
+                        let f: unsafe extern "system" fn(
+                            *mut std::ffi::c_void,
+                            *mut *mut std::ffi::c_void,
+                        ) -> i32 = operation.method(slots::iasync_operation::GET_RESULTS);
+                        crate::com::succeeded(f(operation.as_raw(), &mut value))
+                    };
+                    (ok && !value.is_null()).then(|| unsafe { ComPtr::adopt(value) })?
+                };
+            }
+            other => {
+                tracing::warn!(?other, "p2p-patch: poll terminal status");
+                return None;
+            }
+        }
+    }
+    tracing::warn!("p2p-patch: poll timed out (10s)");
+    None
+}
+
 /// Per-address cache of the `\\?\BTHLEDevice#…` PnP ids seen for a peer.
 ///
 /// `DeviceInformation::FindAllAsync` stalls (status stays Started forever)
@@ -1007,12 +1051,25 @@ impl Inner {
                     }
                 }
             };
-            let Ok(device) = self
-                .await_operation(operation, class_signature(classes::BLUETOOTH_LE_DEVICE))
+            let device = match self
+                .await_operation(operation.clone(), class_signature(classes::BLUETOOTH_LE_DEVICE))
                 .await
-            else {
-                tracing::warn!(dev_id, "p2p-patch: FromIdAsync await failed");
-                continue;
+            {
+                Ok(d) => d,
+                Err(_) => {
+                    // Same in-flight-call poisoning as FindAllAsync: the async
+                    // completion handler never fires while a connect is live.
+                    // Polling the same operation to completion works fine
+                    // (proven live from the probe's le_dial), so poll instead.
+                    tracing::warn!(dev_id, "p2p-patch: FromIdAsync await failed; polling");
+                    match poll_completion(&operation) {
+                        Some(device) => device,
+                        None => {
+                            tracing::warn!(dev_id, "p2p-patch: FromIdAsync poll failed");
+                            continue;
+                        }
+                    }
+                }
             };
             if let Ok(services) = self.discover(&device).await {
                 tracing::warn!(dev_id, n = services.len(), "p2p-patch: discovery result");
