@@ -235,6 +235,8 @@ pub(crate) fn poll_results(operation: &ComPtr) -> Option<ComPtr> {
 pub struct LeAttachment {
     device: ComPtr,
     services: Vec<(BluetoothUuid, ComPtr)>,
+    /// A `GattSession` opened in the resolver's context, or none.
+    session: Option<ComPtr>,
 }
 
 // SAFETY: ComPtr is a plain refcounted COM interface pointer; the underlying
@@ -249,7 +251,12 @@ static LE_ATTACH: std::sync::LazyLock<Mutex<HashMap<String, LeAttachment>>> =
 /// Publish a resolved LE attachment for `address` (`AA:BB:…:FF`) so the next
 /// `gatt().connect()` skips resolution entirely. Call only from outside any
 /// connect; call again after a disconnect to refresh stale handles.
-pub fn register_le_attach(address: &str, device_raw: usize, services: Vec<(String, usize)>) {
+pub fn register_le_attach(
+    address: &str,
+    device_raw: usize,
+    services: Vec<(String, usize)>,
+    session_raw: usize,
+) {
     let Some(device) = (device_raw != 0)
         .then(|| unsafe { ComPtr::adopt(device_raw as *mut std::ffi::c_void) })
         .flatten()
@@ -272,7 +279,13 @@ pub fn register_le_attach(address: &str, device_raw: usize, services: Vec<(Strin
     if let Ok(mut map) = LE_ATTACH.lock() {
         map.insert(
             address.to_uppercase(),
-            LeAttachment { device, services: out },
+            LeAttachment {
+                device,
+                services: out,
+                session: (session_raw != 0)
+                    .then(|| unsafe { ComPtr::adopt(session_raw as *mut std::ffi::c_void) })
+                    .flatten(),
+            },
         );
     }
 }
@@ -956,22 +969,25 @@ impl Inner {
         // is dead on this stack, so an app-resolved LE attachment registered
         // via [`register_le_attach`] is adopted here wholesale — no resolution,
         // no awaits that depend on starved completion handlers.
-        if let Some(LeAttachment { device, services }) = LE_ATTACH
+        if let Some(LeAttachment { device, services, session }) = LE_ATTACH
             .lock()
             .ok()
             .and_then(|mut map| map.remove(&id.to_uppercase()))
         {
             tracing::warn!(id, n = services.len(), "p2p-patch: adopting registered LE attachment");
-            // Open a real GattSession for the adopted handle. Without one the
-            // link has no owner (WinRT keeps it only while a session or service
-            // reference lives) and every later ATT call on those handles hangs —
-            // proven live: characteristic discovery polled Started forever until
-            // the session existed. Synchronous best-effort: FromDeviceIdAsync is
-            // invoked via GetResults after a raw status poll would itself be an
-            // async op, so instead we arm it through await_operation BEFORE the
-            // registry marks anything connected.
-            if let Err(e) = self.ensure_gatt_session(id, &device).await {
-                tracing::warn!(id, %e, "p2p-patch: session open failed; attachment may hang");
+            // Prefer the session the resolver opened OUTSIDE connect; async
+            // ops inside connect are dead on this stack. Only without one do
+            // we try opening it here (usually fails; kept for completeness).
+            match session {
+                Some(session) => {
+                    self.gatt_sessions.lock().unwrap().insert(id.to_owned(), session);
+                    tracing::warn!(id, "p2p-patch: adopted external gatt session");
+                }
+                None => {
+                    if let Err(e) = self.ensure_gatt_session(id, &device).await {
+                        tracing::warn!(id, %e, "p2p-patch: session open failed; attachment may hang");
+                    }
+                }
             }
             self.attach_services_changed_handler(id, &device);
             self.devices.update(id, |d| {
