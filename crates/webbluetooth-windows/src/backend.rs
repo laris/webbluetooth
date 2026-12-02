@@ -1225,16 +1225,29 @@ impl Inner {
         // The raw out-parameter is confined to this block. A bare
         // `*mut c_void` alive across an await makes the whole future
         // `!Send` — `ComPtr` is `Send`, the pointer it is built from is not.
+        //
+        // The async getters live on `IGattDeviceService3`; a service object
+        // straight out of discovery answers the DEFAULT interface, whose
+        // vtable stops at slot 10. Calling slot 11 through it reaches an
+        // unrelated slot (proven live: 'GetCharacteristicsAsync was refused'
+        // against attach-adopted services), so cast first.
+        let service3 = match service.object().cast(interfaces::I_GATT_DEVICE_SERVICE3) {
+            Some(s) => s,
+            None => {
+                return Err(Error::Network(
+                    "the service lacks IGattDeviceService3".into(),
+                ));
+            }
+        };
         let operation = {
             let mut operation: *mut std::ffi::c_void = std::ptr::null_mut();
             let hr = unsafe {
                 let f: unsafe extern "system" fn(
                     *mut std::ffi::c_void,
                     *mut *mut std::ffi::c_void,
-                ) -> i32 = service
-                    .object()
+                ) -> i32 = service3
                     .method(slots::igatt_device_service3::GET_CHARACTERISTICS_ASYNC);
-                f(service.object().as_raw(), &mut operation)
+                f(service3.as_raw(), &mut operation)
             };
             (crate::com::succeeded(hr))
                 .then(|| unsafe { ComPtr::adopt(operation) })
