@@ -967,6 +967,7 @@ impl Inner {
             .spawn(move || {
                 let sta = crate::winrt::coinitialize_sta();
                 tracing::warn!(sta, "p2p-patch: probe thread alive (STA)");
+                let mut waited = 0u32;
                 let operation = match invoke_async(
                     &di_statics,
                     slots::idevice_information_statics::FIND_ALL_ASYNC,
@@ -995,6 +996,10 @@ impl Inner {
                     match status {
                         Some(0) | Some(1) => {
                             crate::winrt::pump_messages();
+                            waited += 1;
+                            if waited % 250 == 0 {
+                                tracing::warn!(?status, waited, "p2p-patch: findall still waiting");
+                            }
                             std::thread::sleep(std::time::Duration::from_millis(20))
                         }
                         Some(3) => break,
