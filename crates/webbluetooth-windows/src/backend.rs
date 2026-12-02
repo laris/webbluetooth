@@ -170,40 +170,45 @@ impl Inner {
     }
 }
 
-/// Block an `IAsyncOperation<BluetoothLEDevice>` to completion by polling its
-/// status slot, returning the result via `GetResults`.
+/// WinRT's `IAsyncStatus`: Pending. The other terminal statuses are all
+/// failures from our point of view here (Started never appears on ops the
+/// runtime already launched).
+const ASYNC_PENDING: i32 = 0;
+const ASYNC_COMPLETED: i32 = 1;
+
+/// Drive an `IAsyncInfo`'s thread-pool work item to completion by polling its
+/// status slot, then return the result via `GetResults` (slot 8 — the same
+/// vtable position across `IAsyncOperation`, `IAsyncOperationWithProgress`,
+/// and every WinRT async interface after IInspectable/IUnknown).
 ///
-/// The last-resort wait for operations created inside a connect: their
-/// completion handlers are not delivered there (see
-/// [`Inner::connect_via_le_records`]), but the runtime still runs them — with
-/// no apartment to marshal to, the work completes on the thread that polls.
-fn poll_completion(operation: &ComPtr) -> Option<ComPtr> {
-    for _ in 0..500 {
-        let status = unsafe {
+/// Last-resort wait for async calls made while a connect is in flight: their
+/// `put_Completed` handlers are starved process-wide on this stack (bthle
+/// activation poisons delivery; proven live, apartment pumping included), but
+/// the raw status slot still reflects the worker when it is read without ever
+/// importing the async machinery — which is what `await_operation` does.
+pub(crate) fn poll_results(operation: &ComPtr) -> Option<ComPtr> {
+    let status = |op: &ComPtr| -> Option<i32> {
+        unsafe {
             let f: unsafe extern "system" fn(*mut std::ffi::c_void, *mut i32) -> i32 =
-                operation.method(slots::iasync_info::STATUS);
+                op.method(slots::iasync_info::STATUS);
             let mut s = 0i32;
-            if crate::com::succeeded(f(operation.as_raw(), &mut s)) {
-                Some(s)
-            } else {
-                None
-            }
-        };
-        match status {
-            Some(0) | Some(1) => std::thread::sleep(std::time::Duration::from_millis(20)),
-            Some(3) => {
-                return {
-                    let mut value: *mut std::ffi::c_void = std::ptr::null_mut();
-                    let ok = unsafe {
-                        let f: unsafe extern "system" fn(
-                            *mut std::ffi::c_void,
-                            *mut *mut std::ffi::c_void,
-                        ) -> i32 = operation.method(slots::iasync_operation::GET_RESULTS);
-                        crate::com::succeeded(f(operation.as_raw(), &mut value))
-                    };
-                    (ok && !value.is_null()).then(|| unsafe { ComPtr::adopt(value) })?
+            crate::com::succeeded(f(op.as_raw(), &mut s)).then_some(s)
+        }
+    };
+    for _ in 0..500 {
+        match status(operation) {
+            Some(ASYNC_COMPLETED) => {
+                let mut value: *mut std::ffi::c_void = std::ptr::null_mut();
+                let ok = unsafe {
+                    let f: unsafe extern "system" fn(
+                        *mut std::ffi::c_void,
+                        *mut *mut std::ffi::c_void,
+                    ) -> i32 = operation.method(slots::iasync_operation::GET_RESULTS);
+                    crate::com::succeeded(f(operation.as_raw(), &mut value))
                 };
+                return (!value.is_null()).then(|| unsafe { ComPtr::adopt(value) })?;
             }
+            Some(ASYNC_PENDING) => std::thread::sleep(std::time::Duration::from_millis(20)),
             other => {
                 tracing::warn!(?other, "p2p-patch: poll terminal status");
                 return None;
@@ -1051,36 +1056,68 @@ impl Inner {
                     }
                 }
             };
-            let device = match self
-                .await_operation(operation.clone(), class_signature(classes::BLUETOOTH_LE_DEVICE))
-                .await
-            {
-                Ok(d) => d,
-                Err(_) => {
-                    // Same in-flight-call poisoning as FindAllAsync: the async
-                    // completion handler never fires while a connect is live.
-                    // Polling the same operation to completion works fine
-                    // (proven live from the probe's le_dial), so poll instead.
-                    tracing::warn!(dev_id, "p2p-patch: FromIdAsync await failed; polling");
-                    match poll_completion(&operation) {
-                        Some(device) => device,
-                        None => {
-                            tracing::warn!(dev_id, "p2p-patch: FromIdAsync poll failed");
-                            continue;
-                        }
-                    }
-                }
+            // Poll FIRST inside a connect: the completion handler is starved
+            // while a connect is in flight (proven live), so awaiting it would
+            // burn its full timeout before the poll fallback could run. The
+            // status-slot poll has no such dependency.
+            let Some(device) = poll_results(&operation) else {
+                tracing::warn!(dev_id, "p2p-patch: FromIdAsync poll failed");
+                continue;
             };
-            if let Ok(services) = self.discover(&device).await {
+            let services = match self.discover_on_handle(&device).await {
+                Ok(s) => s,
+                Err(_) => Vec::new(),
+            };
+            if !services.is_empty() {
                 tracing::warn!(dev_id, n = services.len(), "p2p-patch: discovery result");
-                if !services.is_empty() {
-                    return Some((device, services));
-                }
-            } else {
-                tracing::warn!(dev_id, "p2p-patch: discovery failed");
+                return Some((device, services));
             }
+            tracing::warn!(dev_id, "p2p-patch: discovery empty/failed for record");
         }
         None
+    }
+
+    /// `GetGattServicesWithCacheModeAsync(Uncached)` polled to completion,
+    /// then the service vector unpacked — the connect-time sibling of
+    /// [`Inner::discover`], which relies on `put_Completed` delivery that a
+    /// live connect starves.
+    async fn discover_on_handle(&self, device: &ComPtr) -> Result<Vec<(BluetoothUuid, ComPtr)>> {
+        let operation = {
+            let mut operation: *mut std::ffi::c_void = std::ptr::null_mut();
+            let hr = unsafe {
+                let f: unsafe extern "system" fn(
+                    *mut std::ffi::c_void,
+                    i32,
+                    *mut *mut std::ffi::c_void,
+                ) -> i32 = device.method(slots::ibluetooth_ledevice3::GET_GATT_SERVICES_WITH_CACHE_MODE_ASYNC);
+                f(device.as_raw(), 1 /* Uncached */, &mut operation)
+            };
+            (crate::com::succeeded(hr))
+                .then(|| unsafe { ComPtr::adopt(operation) })
+                .flatten()
+        }
+        .ok_or_else(|| Error::Network("GetGattServicesWithCacheModeAsync was refused".into()))?;
+
+        let result = poll_results(&operation)
+            .ok_or_else(|| Error::Network("service discovery did not complete".into()))?;
+
+        let status =
+            ble::get_i32(&result, slots::igatt_device_services_result::STATUS).unwrap_or(i32::MIN);
+        if status != GATT_SUCCESS {
+            return Err(gatt_error("service discovery", status));
+        }
+
+        let list = ble::get_object(&result, slots::igatt_device_services_result::SERVICES)
+            .ok_or_else(|| Error::Network("discovery returned no service vector".into()))?;
+        let mut services = Vec::new();
+        ble::for_each(&list, |service| {
+            if let Some(uuid) = ble::get_guid(&service, slots::igatt_device_service::UUID) {
+                if let Ok(uuid) = BluetoothUuid::parse(&uuid.to_string()) {
+                    services.push((uuid, service));
+                }
+            }
+        });
+        Ok(services)
     }
 
     /// Subscribe to `GattServicesChanged`, WinRT's account of the Service
