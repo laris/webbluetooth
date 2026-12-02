@@ -1108,6 +1108,9 @@ impl Inner {
                 .await_operation(operation, class_signature(classes::GATT_SESSION))
                 .await?,
         };
+        if session.as_raw().is_null() {
+            return Err(Error::Network("GattSession came back null".into()));
+        }
         // Keep the session alive with the device: releasing it lets Windows
         // tear the link down between ATT calls.
         self.gatt_sessions
