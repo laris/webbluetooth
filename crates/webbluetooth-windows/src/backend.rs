@@ -170,9 +170,8 @@ impl Inner {
     }
 }
 
-/// WinRT's `IAsyncStatus`: Pending. The other terminal statuses are all
-/// failures from our point of view here (Started never appears on ops the
-/// runtime already launched).
+/// WinRT's `IAsyncStatus`: Pending and Completed. The other statuses are
+/// failures from our point of view here.
 const ASYNC_PENDING: i32 = 0;
 const ASYNC_COMPLETED: i32 = 1;
 
@@ -219,27 +218,59 @@ pub(crate) fn poll_results(operation: &ComPtr) -> Option<ComPtr> {
     None
 }
 
-/// Per-address cache of the `\\?\BTHLEDevice#…` PnP ids seen for a peer.
+/// A resolved LE-transport attachment produced OUTSIDE any connect: the
+/// `BluetoothLEDevice` handle opened via a cached `\\?\BTHLEDevice#…` id, plus
+/// its discovered service list.
 ///
-/// `DeviceInformation::FindAllAsync` stalls (status stays Started forever)
-/// when its completion is awaited from inside an in-flight WinRT Bluetooth
-/// call on this stack — proven live, even on a dedicated STA thread with a
-/// message pump. It works fine from ordinary callers, so the app pre-seeds
-/// this map outside any connect and [`Inner::connect_via_le_records`] reads
-/// it instead of enumerating (see 0.bt/docs/field-notes.md).
-static LE_IDS: std::sync::LazyLock<Mutex<HashMap<String, Vec<String>>>> =
+/// Why this exists (proven live; 0.bt/docs/field-notes.md): every new WinRT
+/// Bluetooth async operation invoked while a connect is in flight is dead on
+/// this stack — `put_Completed` handlers are starved process-wide AND the
+/// status slot stays Started forever, even on a pumped STA thread. So the app
+/// performs FindAllAsync -> FromIdAsync -> Uncached discovery in ordinary
+/// context, then hands the finished handles to [`register_le_attach`] before
+/// calling `gatt().connect()`, which adopts them wholesale.
+pub struct LeAttachment {
+    device: ComPtr,
+    services: Vec<(BluetoothUuid, ComPtr)>,
+}
+
+// SAFETY: ComPtr is a plain refcounted COM interface pointer; the underlying
+// WinRT objects (BluetoothLEDevice, GattDeviceService) are documented
+// free-threaded, and the fork already moves them across tasks.
+unsafe impl Send for LeAttachment {}
+unsafe impl Sync for LeAttachment {}
+
+static LE_ATTACH: std::sync::LazyLock<Mutex<HashMap<String, LeAttachment>>> =
     std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
 
-/// Publish BTHLE device-record ids for `address` (`AA:BB:…:FF`) so a later
-/// `gatt().connect()` can dial the LE transport via `FromIdAsync`. Call this
-/// from a normal context (scan sighting, startup enumeration); never from
-/// inside a connect.
-pub fn register_le_ids(address: &str, ids: Vec<String>) {
-    if ids.is_empty() {
+/// Publish a resolved LE attachment for `address` (`AA:BB:…:FF`) so the next
+/// `gatt().connect()` skips resolution entirely. Call only from outside any
+/// connect; call again after a disconnect to refresh stale handles.
+pub fn register_le_attach(address: &str, device_raw: usize, services: Vec<(String, usize)>) {
+    let Some(device) = (device_raw != 0)
+        .then(|| unsafe { ComPtr::adopt(device_raw as *mut std::ffi::c_void) })
+        .flatten()
+    else {
         return;
+    };
+    let mut out = Vec::new();
+    for (uuid, raw) in services {
+        if raw == 0 {
+            continue;
+        }
+        // Each registered pointer is adopted (+1 by the caller);
+        // cloning below would double-count, so take them one-handed.
+        let Some(ptr) = (raw != 0).then_some(raw) else { continue };
+        let Ok(parsed) = BluetoothUuid::parse(&uuid) else { continue };
+        if let Some(com) = unsafe { ComPtr::adopt(ptr as *mut std::ffi::c_void) } {
+            out.push((parsed, com));
+        }
     }
-    if let Ok(mut map) = LE_IDS.lock() {
-        map.insert(address.to_uppercase(), ids);
+    if let Ok(mut map) = LE_ATTACH.lock() {
+        map.insert(
+            address.to_uppercase(),
+            LeAttachment { device, services: out },
+        );
     }
 }
 
@@ -915,25 +946,24 @@ impl Inner {
             return Ok(());
         }
         let address = self.devices.get(id, |d| d.inner.address)?;
-        tracing::warn!(id, "p2p-patch: connect start (le-record probe next)");
 
-        // Against a paired dual-mode peer (e.g. a Mac),
-        // FromBluetoothAddressAsync(addr) succeeds but lands on the peer's
-        // CLASSIC transport (BTHENUM owns the addr), and service discovery on
-        // that handle answers S_OK with ZERO services against an LE-only GATT
-        // server — which callers downstream see as a failed connect. The
-        // cached BTHLEDevice device ids from DeviceInformation enumeration
-        // open the LE transport instead; their Uncached discovery returns the
-        // real attribute table. Proven live against macOS peers (see
-        // 0.bt/docs/field-notes.md). Try each until one yields services.
-        if let Some((device, services)) = self.connect_via_le_records(address).await {
+        // Attach-before-connect (proven necessary; 0.bt/docs/field-notes.md):
+        // every WinRT Bluetooth async op invoked while a connect is in flight
+        // is dead on this stack, so an app-resolved LE attachment registered
+        // via [`register_le_attach`] is adopted here wholesale — no resolution,
+        // no awaits that depend on starved completion handlers.
+        if let Some(LeAttachment { device, services }) = LE_ATTACH
+            .lock()
+            .ok()
+            .and_then(|mut map| map.remove(&id.to_uppercase()))
+        {
+            tracing::warn!(id, n = services.len(), "p2p-patch: adopting registered LE attachment");
             self.attach_services_changed_handler(id, &device);
             self.devices.update(id, |d| {
                 d.connected = true;
                 d.inner.device = Some(device);
                 d.inner.services = services;
             });
-            self.read_max_pdu_size(id).await;
             return Ok(());
         }
 
@@ -985,146 +1015,11 @@ impl Inner {
         Ok(())
     }
 
-    /// Resolve the peer over cached `\\?\BTHLEDevice#…` device records
-    /// (slot 6 `FromIdAsync`) and try Uncached service discovery on each,
-    /// returning the first handle+services pair that is non-empty.
-    ///
-    /// The ids come from [`register_le_ids`] rather than live enumeration:
-    /// `FindAllAsync` never completes when awaited inside a connect on this
-    /// stack (proven live; apartment pumping notwithstanding), while the same
-    /// call from ordinary callers returns instantly. A record for a *stale*
-    /// LE-transport instance also exists in the PnP store and answers
-    /// discovery with zero services, so every candidate gets a try.
-    async fn connect_via_le_records(
-        self: &Arc<Self>,
-        address: u64,
-    ) -> Option<(ComPtr, Vec<(BluetoothUuid, ComPtr)>)> {
-        let hex = format!("{address:012x}");
-        tracing::warn!(hex, "p2p-patch: le-record probe start");
-
-        let addr_colon = ble::format_address(address);
-        let ids = match LE_IDS.lock() {
-            Ok(map) => map.get(&addr_colon).cloned().unwrap_or_default(),
-            Err(_) => Vec::new(),
-        };
-        tracing::warn!(count = ids.len(), "p2p-patch: cached bthle records");
-        if ids.is_empty() {
-            return None;
-        }
-
-        let le_statics = match ble::statics(
-            classes::BLUETOOTH_LE_DEVICE,
-            interfaces::I_BLUETOOTH_LE_DEVICE_STATICS,
-        ) {
-            Some(s) => s,
-            None => {
-                tracing::warn!("p2p-patch: le statics MISSING");
-                return None;
-            }
-        };
-
-        for dev_id in ids {
-            // The raw out-parameter and HSTRING are confined to this block:
-            // either alive across an await makes the future `!Send`.
-            let operation = {
-                let id = match winrt::WinRtString::new(&dev_id) {
-                    Some(s) => s,
-                    None => {
-                        tracing::warn!(dev_id, "p2p-patch: WinRtString FAILED");
-                        continue;
-                    }
-                };
-                let mut operation: *mut std::ffi::c_void = std::ptr::null_mut();
-                let hr = unsafe {
-                    let f: unsafe extern "system" fn(
-                        *mut std::ffi::c_void,
-                        winrt::HString,
-                        *mut *mut std::ffi::c_void,
-                    ) -> i32 =
-                        le_statics.method(slots::ibluetooth_ledevice_statics::FROM_ID_ASYNC);
-                    f(le_statics.as_raw(), id.as_raw(), &mut operation)
-                };
-                if !crate::com::succeeded(hr) {
-                    tracing::warn!(dev_id, hr, "p2p-patch: FromIdAsync call refused");
-                    continue;
-                }
-                match unsafe { ComPtr::adopt(operation) } {
-                    Some(op) => op,
-                    None => {
-                        tracing::warn!(dev_id, "p2p-patch: FromIdAsync null");
-                        continue;
-                    }
-                }
-            };
-            // Poll FIRST inside a connect: the completion handler is starved
-            // while a connect is in flight (proven live), so awaiting it would
-            // burn its full timeout before the poll fallback could run. The
-            // status-slot poll has no such dependency.
-            let Some(device) = poll_results(&operation) else {
-                tracing::warn!(dev_id, "p2p-patch: FromIdAsync poll failed");
-                continue;
-            };
-            let services = match self.discover_on_handle(&device).await {
-                Ok(s) => s,
-                Err(_) => Vec::new(),
-            };
-            if !services.is_empty() {
-                tracing::warn!(dev_id, n = services.len(), "p2p-patch: discovery result");
-                return Some((device, services));
-            }
-            tracing::warn!(dev_id, "p2p-patch: discovery empty/failed for record");
-        }
-        None
-    }
-
-    /// `GetGattServicesWithCacheModeAsync(Uncached)` polled to completion,
-    /// then the service vector unpacked — the connect-time sibling of
-    /// [`Inner::discover`], which relies on `put_Completed` delivery that a
-    /// live connect starves.
-    async fn discover_on_handle(&self, device: &ComPtr) -> Result<Vec<(BluetoothUuid, ComPtr)>> {
-        let operation = {
-            let mut operation: *mut std::ffi::c_void = std::ptr::null_mut();
-            let hr = unsafe {
-                let f: unsafe extern "system" fn(
-                    *mut std::ffi::c_void,
-                    i32,
-                    *mut *mut std::ffi::c_void,
-                ) -> i32 = device.method(slots::ibluetooth_ledevice3::GET_GATT_SERVICES_WITH_CACHE_MODE_ASYNC);
-                f(device.as_raw(), 1 /* Uncached */, &mut operation)
-            };
-            (crate::com::succeeded(hr))
-                .then(|| unsafe { ComPtr::adopt(operation) })
-                .flatten()
-        }
-        .ok_or_else(|| Error::Network("GetGattServicesWithCacheModeAsync was refused".into()))?;
-
-        let result = poll_results(&operation)
-            .ok_or_else(|| Error::Network("service discovery did not complete".into()))?;
-
-        let status =
-            ble::get_i32(&result, slots::igatt_device_services_result::STATUS).unwrap_or(i32::MIN);
-        if status != GATT_SUCCESS {
-            return Err(gatt_error("service discovery", status));
-        }
-
-        let list = ble::get_object(&result, slots::igatt_device_services_result::SERVICES)
-            .ok_or_else(|| Error::Network("discovery returned no service vector".into()))?;
-        let mut services = Vec::new();
-        ble::for_each(&list, |service| {
-            if let Some(uuid) = ble::get_guid(&service, slots::igatt_device_service::UUID) {
-                if let Ok(uuid) = BluetoothUuid::parse(&uuid.to_string()) {
-                    services.push((uuid, service));
-                }
-            }
-        });
-        Ok(services)
-    }
-
     /// Subscribe to `GattServicesChanged`, WinRT's account of the Service
     /// Changed indication.
     ///
     /// Windows subscribes to that characteristic itself and re-discovers, so
-    /// what arrives is the result rather than the indication — the same shape
+    /// what arrives is the result rather than the indication 鈥?the same shape
     /// as CoreBluetooth's `didModifyServices:` and BlueZ's GATT objects coming
     /// and going. Without it every handle stays valid on paper after the peer
     /// has rearranged its attribute table underneath them.
@@ -1169,7 +1064,7 @@ impl Inner {
     async fn discover(&self, device: &ComPtr) -> Result<Vec<(BluetoothUuid, ComPtr)>> {
         // The raw out-parameter is confined to this block. A bare
         // `*mut c_void` alive across an await makes the whole future
-        // `!Send` — `ComPtr` is `Send`, the pointer it is built from is not.
+        // `!Send` 鈥?`ComPtr` is `Send`, the pointer it is built from is not.
         let operation = {
             let mut operation: *mut std::ffi::c_void = std::ptr::null_mut();
             let hr = unsafe {
@@ -1257,12 +1152,12 @@ impl Inner {
     ) -> Result<Vec<Handle>> {
         let _guard = self.gatt_lock(id).await?;
 
-        // `IGattDeviceService3`, like the characteristic call — the original
+        // `IGattDeviceService3`, like the characteristic call 鈥?the original
         // `IGattDeviceService.GetIncludedServices` is synchronous and
         // deprecated.
         // The raw out-parameter is confined to this block. A bare
         // `*mut c_void` alive across an await makes the whole future
-        // `!Send` — `ComPtr` is `Send`, the pointer it is built from is not.
+        // `!Send` 鈥?`ComPtr` is `Send`, the pointer it is built from is not.
         let operation = {
             let mut operation: *mut std::ffi::c_void = std::ptr::null_mut();
             let hr = unsafe {
