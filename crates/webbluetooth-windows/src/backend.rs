@@ -843,6 +843,26 @@ impl Inner {
         }
         let address = self.devices.get(id, |d| d.inner.address)?;
 
+        // Against a paired dual-mode peer (e.g. a Mac),
+        // FromBluetoothAddressAsync(addr) succeeds but lands on the peer's
+        // CLASSIC transport (BTHENUM owns the addr), and service discovery on
+        // that handle answers S_OK with ZERO services against an LE-only GATT
+        // server — which callers downstream see as a failed connect. The
+        // cached BTHLEDevice device ids from DeviceInformation enumeration
+        // open the LE transport instead; their Uncached discovery returns the
+        // real attribute table. Proven live against macOS peers (see
+        // 0.bt/docs/field-notes.md). Try each until one yields services.
+        if let Some((device, services)) = self.connect_via_le_records(address).await {
+            self.attach_services_changed_handler(id, &device);
+            self.devices.update(id, |d| {
+                d.connected = true;
+                d.inner.device = Some(device);
+                d.inner.services = services;
+            });
+            self.read_max_pdu_size(id).await;
+            return Ok(());
+        }
+
         let statics = ble::statics(
             classes::BLUETOOTH_LE_DEVICE,
             interfaces::I_BLUETOOTH_LE_DEVICE_STATICS,
@@ -889,6 +909,78 @@ impl Inner {
         // larger MTU, not the link.
         self.read_max_pdu_size(id).await;
         Ok(())
+    }
+
+    /// Resolve the peer over its cached `\\?\BTHLEDevice#…` device records
+    /// (slot 6 `FromIdAsync`) and try Uncached service discovery on each,
+    /// returning the first handle+services pair that is non-empty.
+    ///
+    /// A record for a *stale* LE-transport instance also exists in the PnP
+    /// store and answers discovery with zero services, so every candidate gets
+    /// a try rather than only the newest one. Uses bare `FindAllAsync()`:
+    /// full-text/AQS filtering is rejected on some stacks (0.bt field notes).
+    async fn connect_via_le_records(
+        self: &Arc<Self>,
+        address: u64,
+    ) -> Option<(ComPtr, Vec<(BluetoothUuid, ComPtr)>)> {
+        let hex = format!("{address:012x}");
+
+        let statics = ble::statics(
+            classes::DEVICE_INFORMATION,
+            interfaces::I_DEVICE_INFORMATION_STATICS,
+        )?;
+        let operation = invoke_async(&statics, slots::idevice_information_statics::FIND_ALL_ASYNC)?;
+        let found = self
+            .await_operation(operation, device_information_collection())
+            .await
+            .ok()?;
+
+        let mut ids = Vec::new();
+        ble::for_each(&found, |information| {
+            let Some(dev_id) = ble::get_string(&information, slots::idevice_information::ID)
+            else {
+                return;
+            };
+            if dev_id.contains("BTHLEDevice") && dev_id.to_lowercase().contains(&hex) {
+                ids.push(dev_id);
+            }
+        });
+
+        let le_statics = ble::statics(
+            classes::BLUETOOTH_LE_DEVICE,
+            interfaces::I_BLUETOOTH_LE_DEVICE_STATICS,
+        )?;
+        for dev_id in ids {
+            // The raw out-parameter and HSTRING are confined to this block:
+            // either alive across an await makes the future `!Send`.
+            let operation = {
+                let id = winrt::WinRtString::new(&dev_id)?;
+                let mut operation: *mut std::ffi::c_void = std::ptr::null_mut();
+                let hr = unsafe {
+                    let f: unsafe extern "system" fn(
+                        *mut std::ffi::c_void,
+                        winrt::HString,
+                        *mut *mut std::ffi::c_void,
+                    ) -> i32 = statics.method(slots::ibluetooth_ledevice_statics::FROM_ID_ASYNC);
+                    f(le_statics.as_raw(), id.as_raw(), &mut operation)
+                };
+                (crate::com::succeeded(hr))
+                    .then(|| unsafe { ComPtr::adopt(operation) })
+                    .flatten()
+            }?;
+            let Ok(device) = self
+                .await_operation(operation, class_signature(classes::BLUETOOTH_LE_DEVICE))
+                .await
+            else {
+                continue;
+            };
+            if let Ok(services) = self.discover(&device).await {
+                if !services.is_empty() {
+                    return Some((device, services));
+                }
+            }
+        }
+        None
     }
 
     /// Subscribe to `GattServicesChanged`, WinRT's account of the Service
