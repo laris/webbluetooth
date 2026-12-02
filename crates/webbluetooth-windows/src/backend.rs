@@ -1255,12 +1255,24 @@ impl Inner {
         }
         .ok_or_else(|| Error::Network("GetCharacteristicsAsync was refused".into()))?;
 
-        let result = self
+        let result = match self
             .await_operation(
-                operation,
+                operation.clone(),
                 class_signature(classes::GATT_CHARACTERISTICS_RESULT),
             )
-            .await?;
+            .await
+        {
+            Ok(r) => r,
+            Err(_) => {
+                // A connect that adopted an external attachment never armed
+                // WinRT's own async machinery, so put_Completed can go undelivered
+                // for operations on those handles (proven live). The status-slot
+                // poll always reflects the worker.
+                tracing::warn!("p2p-patch: characteristics handler starved; polling");
+                poll_results(&operation)
+                    .ok_or_else(|| Error::Network("characteristic discovery hung".into()))?
+            }
+        };
         let status =
             ble::get_i32(&result, slots::igatt_characteristics_result::STATUS).unwrap_or(i32::MIN);
         if status != GATT_SUCCESS {
