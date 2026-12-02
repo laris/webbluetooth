@@ -927,15 +927,76 @@ impl Inner {
         let hex = format!("{address:012x}");
         tracing::warn!(hex, "p2p-patch: le-record probe start");
 
-        let statics = ble::statics(
+        // Bare FindAllAsync() gets cancelled inside a connect (proven live);
+        // the AQS-filtered overload the adapters path uses works. Scope it to
+        // LE device records with BluetoothLEDevice's own selector.
+        let le_statics = match ble::statics(
+            classes::BLUETOOTH_LE_DEVICE,
+            interfaces::I_BLUETOOTH_LE_DEVICE_STATICS,
+        ) {
+            Some(s) => s,
+            None => {
+                tracing::warn!("p2p-patch: le statics MISSING");
+                return None;
+            }
+        };
+        let selector = match ble::get_string(
+            &le_statics,
+            slots::ibluetooth_ledevice_statics::GET_DEVICE_SELECTOR,
+        ) {
+            Some(s) => s,
+            None => {
+                tracing::warn!("p2p-patch: LE GetDeviceSelector MISSING");
+                return None;
+            }
+        };
+        let di_statics = match ble::statics(
             classes::DEVICE_INFORMATION,
             interfaces::I_DEVICE_INFORMATION_STATICS,
-        )?;
-        let operation = invoke_async(&statics, slots::idevice_information_statics::FIND_ALL_ASYNC)?;
-        let found = self
+        ) {
+            Some(s) => s,
+            None => {
+                tracing::warn!("p2p-patch: di statics MISSING");
+                return None;
+            }
+        };
+        tracing::warn!("p2p-patch: statics ok");
+        let operation = {
+            let sel = match winrt::WinRtString::new(&selector) {
+                Some(s) => s,
+                None => return None,
+            };
+            let mut operation: *mut std::ffi::c_void = std::ptr::null_mut();
+            let hr = unsafe {
+                let f: unsafe extern "system" fn(
+                    *mut std::ffi::c_void,
+                    winrt::HString,
+                    *mut *mut std::ffi::c_void,
+                ) -> i32 =
+                    di_statics.method(slots::idevice_information_statics::FIND_ALL_ASYNC_AQS_FILTER);
+                f(di_statics.as_raw(), sel.as_raw(), &mut operation)
+            };
+            if !crate::com::succeeded(hr) {
+                tracing::warn!(hr, "p2p-patch: FindAllAsync(selector) refused");
+                return None;
+            }
+            match unsafe { ComPtr::adopt(operation) } {
+                Some(op) => op,
+                None => return None,
+            }
+        };
+        tracing::warn!("p2p-patch: findall invoked");
+        let found = match self
             .await_operation(operation, device_information_collection())
             .await
-            .ok()?;
+        {
+            Ok(f) => f,
+            Err(e) => {
+                tracing::warn!(?e, "p2p-patch: findall FAILED");
+                return None;
+            }
+        };
+        tracing::warn!("p2p-patch: findall awaited");
 
         let mut ids = Vec::new();
         ble::for_each(&found, |information| {
@@ -949,32 +1010,44 @@ impl Inner {
         });
         tracing::warn!(count = ids.len(), "p2p-patch: bthle records found");
 
-        let le_statics = ble::statics(
-            classes::BLUETOOTH_LE_DEVICE,
-            interfaces::I_BLUETOOTH_LE_DEVICE_STATICS,
-        )?;
         for dev_id in ids {
             // The raw out-parameter and HSTRING are confined to this block:
             // either alive across an await makes the future `!Send`.
             let operation = {
-                let id = winrt::WinRtString::new(&dev_id)?;
+                let id = match winrt::WinRtString::new(&dev_id) {
+                    Some(s) => s,
+                    None => {
+                        tracing::warn!(dev_id, "p2p-patch: WinRtString FAILED");
+                        continue;
+                    }
+                };
                 let mut operation: *mut std::ffi::c_void = std::ptr::null_mut();
                 let hr = unsafe {
                     let f: unsafe extern "system" fn(
                         *mut std::ffi::c_void,
                         winrt::HString,
                         *mut *mut std::ffi::c_void,
-                    ) -> i32 = statics.method(slots::ibluetooth_ledevice_statics::FROM_ID_ASYNC);
+                    ) -> i32 =
+                        le_statics.method(slots::ibluetooth_ledevice_statics::FROM_ID_ASYNC);
                     f(le_statics.as_raw(), id.as_raw(), &mut operation)
                 };
-                (crate::com::succeeded(hr))
-                    .then(|| unsafe { ComPtr::adopt(operation) })
-                    .flatten()
-            }?;
+                if !crate::com::succeeded(hr) {
+                    tracing::warn!(dev_id, hr, "p2p-patch: FromIdAsync call refused");
+                    continue;
+                }
+                match unsafe { ComPtr::adopt(operation) } {
+                    Some(op) => op,
+                    None => {
+                        tracing::warn!(dev_id, "p2p-patch: FromIdAsync null");
+                        continue;
+                    }
+                }
+            };
             let Ok(device) = self
                 .await_operation(operation, class_signature(classes::BLUETOOTH_LE_DEVICE))
                 .await
             else {
+                tracing::warn!(dev_id, "p2p-patch: FromIdAsync await failed");
                 continue;
             };
             if let Ok(services) = self.discover(&device).await {
