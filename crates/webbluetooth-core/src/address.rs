@@ -15,3 +15,12 @@ pub fn is_bluetooth_address(id: &str) -> bool {
     }
     parts == 6
 }
+
+/// A Bluetooth address id as the lowercase 12-hex form WinRT embeds in its
+/// `BTHLEDevice#…` PnP ids (`AA:BB:CC:DD:EE:FF` -> `aabbccddeeff`).
+///
+/// Lets a caller match scan sightings (address ids) against enumerated BTHLE
+/// device records without depending on the Windows backend's own formatter.
+pub fn winrt_address_hex(id: &str) -> Option<String> {
+    is_bluetooth_address(id).then(|| id.replace(':', "").to_lowercase())
+}

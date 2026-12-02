@@ -170,6 +170,30 @@ impl Inner {
     }
 }
 
+/// Per-address cache of the `\\?\BTHLEDevice#…` PnP ids seen for a peer.
+///
+/// `DeviceInformation::FindAllAsync` stalls (status stays Started forever)
+/// when its completion is awaited from inside an in-flight WinRT Bluetooth
+/// call on this stack — proven live, even on a dedicated STA thread with a
+/// message pump. It works fine from ordinary callers, so the app pre-seeds
+/// this map outside any connect and [`Inner::connect_via_le_records`] reads
+/// it instead of enumerating (see 0.bt/docs/field-notes.md).
+static LE_IDS: std::sync::LazyLock<Mutex<HashMap<String, Vec<String>>>> =
+    std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Publish BTHLE device-record ids for `address` (`AA:BB:…:FF`) so a later
+/// `gatt().connect()` can dial the LE transport via `FromIdAsync`. Call this
+/// from a normal context (scan sighting, startup enumeration); never from
+/// inside a connect.
+pub fn register_le_ids(address: &str, ids: Vec<String>) {
+    if ids.is_empty() {
+        return;
+    }
+    if let Ok(mut map) = LE_IDS.lock() {
+        map.insert(address.to_uppercase(), ids);
+    }
+}
+
 impl Inner {
     pub fn new(show_power_alert: bool) -> Arc<Self> {
         Self::with_restoration(show_power_alert, None, BTreeSet::new())
@@ -912,14 +936,16 @@ impl Inner {
         Ok(())
     }
 
-    /// Resolve the peer over its cached `\\?\BTHLEDevice#…` device records
+    /// Resolve the peer over cached `\\?\BTHLEDevice#…` device records
     /// (slot 6 `FromIdAsync`) and try Uncached service discovery on each,
     /// returning the first handle+services pair that is non-empty.
     ///
-    /// A record for a *stale* LE-transport instance also exists in the PnP
-    /// store and answers discovery with zero services, so every candidate gets
-    /// a try rather than only the newest one. Uses bare `FindAllAsync()`:
-    /// full-text/AQS filtering is rejected on some stacks (0.bt field notes).
+    /// The ids come from [`register_le_ids`] rather than live enumeration:
+    /// `FindAllAsync` never completes when awaited inside a connect on this
+    /// stack (proven live; apartment pumping notwithstanding), while the same
+    /// call from ordinary callers returns instantly. A record for a *stale*
+    /// LE-transport instance also exists in the PnP store and answers
+    /// discovery with zero services, so every candidate gets a try.
     async fn connect_via_le_records(
         self: &Arc<Self>,
         address: u64,
@@ -927,9 +953,16 @@ impl Inner {
         let hex = format!("{address:012x}");
         tracing::warn!(hex, "p2p-patch: le-record probe start");
 
-        // Bare FindAllAsync() gets cancelled inside a connect (proven live);
-        // the AQS-filtered overload the adapters path uses works. Scope it to
-        // LE device records with BluetoothLEDevice's own selector.
+        let addr_colon = ble::format_address(address);
+        let ids = match LE_IDS.lock() {
+            Ok(map) => map.get(&addr_colon).cloned().unwrap_or_default(),
+            Err(_) => Vec::new(),
+        };
+        tracing::warn!(count = ids.len(), "p2p-patch: cached bthle records");
+        if ids.is_empty() {
+            return None;
+        }
+
         let le_statics = match ble::statics(
             classes::BLUETOOTH_LE_DEVICE,
             interfaces::I_BLUETOOTH_LE_DEVICE_STATICS,
@@ -940,114 +973,6 @@ impl Inner {
                 return None;
             }
         };
-        let selector = match ble::get_string(
-            &le_statics,
-            slots::ibluetooth_ledevice_statics::GET_DEVICE_SELECTOR,
-        ) {
-            Some(s) => s,
-            None => {
-                tracing::warn!("p2p-patch: LE GetDeviceSelector MISSING");
-                return None;
-            }
-        };
-        tracing::warn!(sel = selector.as_str(), "p2p-patch: selector ok");
-        let statics = ble::statics(
-            classes::DEVICE_INFORMATION,
-            interfaces::I_DEVICE_INFORMATION_STATICS,
-        )?;
-        tracing::warn!("p2p-patch: di statics ok");
-        // DeviceInformation enumeration needs an apartment message pump: on a
-        // pumpless thread it stays Started forever (proven live), and its
-        // completion work is delivered as window messages. Create the
-        // operation ON the pump thread too — an operation born in one
-        // apartment does not deliver work to another's queue.
-        let di_statics = statics;
-        let found = match std::thread::Builder::new()
-            .stack_size(1 << 20)
-            .spawn(move || {
-                let sta = crate::winrt::coinitialize_sta();
-                tracing::warn!(sta, "p2p-patch: probe thread alive (STA)");
-                let mut waited = 0u32;
-                let operation = match invoke_async(
-                    &di_statics,
-                    slots::idevice_information_statics::FIND_ALL_ASYNC,
-                ) {
-                    Some(op) => op,
-                    None => {
-                        tracing::warn!("p2p-patch: findall invoke failed on pump thread");
-                        return None;
-                    }
-                };
-                tracing::warn!("p2p-patch: findall invoked on pump thread");
-                loop {
-                    tracing::warn!("p2p-patch: poll enter");
-                    let status = unsafe {
-                        let f: unsafe extern "system" fn(*mut std::ffi::c_void, *mut i32) -> i32 =
-                            operation.method(slots::iasync_info::STATUS);
-                        let mut s = 0i32;
-                        let hr = f(operation.as_raw(), &mut s);
-                        if crate::com::succeeded(hr) {
-                            Some(s)
-                        } else {
-                            None
-                        }
-                    };
-                    tracing::warn!(?status, "p2p-patch: poll");
-                    match status {
-                        Some(0) | Some(1) => {
-                            crate::winrt::pump_messages();
-                            waited += 1;
-                            if waited % 250 == 0 {
-                                tracing::warn!(?status, waited, "p2p-patch: findall still waiting");
-                            }
-                            std::thread::sleep(std::time::Duration::from_millis(20))
-                        }
-                        Some(3) => break,
-                        other => {
-                            tracing::warn!(?other, "p2p-patch: findall poll terminal");
-                            return None;
-                        }
-                    }
-                }
-                let value = {
-                    let mut value: *mut std::ffi::c_void = std::ptr::null_mut();
-                    let ok = unsafe {
-                        let f: unsafe extern "system" fn(
-                            *mut std::ffi::c_void,
-                            *mut *mut std::ffi::c_void,
-                        ) -> i32 = operation.method(slots::iasync_operation::GET_RESULTS);
-                        crate::com::succeeded(f(operation.as_raw(), &mut value))
-                    };
-                    if !ok || value.is_null() {
-                        tracing::warn!("p2p-patch: findall GetResults empty");
-                        return None;
-                    }
-                    unsafe { ComPtr::adopt(value) }
-                }?;
-                let _ = di_statics; // keep statics alive on this apartment thread
-                Some(value)
-            })
-            .map(|h| h.join())
-            .unwrap_or(Err(std::boxed::Box::new("spawn failed"))) {
-            Ok(Some(f)) => f,
-            _ => {
-                tracing::warn!("p2p-patch: findall probe thread gave up");
-                return None;
-            }
-        };
-        tracing::warn!("p2p-patch: findall awaited");
-
-        let mut ids = Vec::new();
-        ble::for_each(&found, |information| {
-            let Some(dev_id) = ble::get_string(&information, slots::idevice_information::ID)
-            else {
-                return;
-            };
-            if dev_id.contains("BTHLEDevice") && dev_id.to_lowercase().contains(&hex) {
-                ids.push(dev_id);
-            }
-        });
-        tracing::warn!(count = ids.len(), "p2p-patch: bthle records found");
 
         for dev_id in ids {
             // The raw out-parameter and HSTRING are confined to this block:
