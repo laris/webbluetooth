@@ -140,6 +140,63 @@ pub fn to_utf16(s: &str) -> Vec<u16> {
 ///
 /// Every thread that touches WinRT must, and it is refcounted, so calling twice
 /// is fine as long as each is balanced.
+/// Join the single-threaded apartment (STA) on this thread. Unlike MTA,
+/// an STA has a message queue, which `DeviceInformation` enumerations need
+/// pumped to progress: their completion work arrives as window messages.
+pub fn initialize_sta() -> bool {
+    // S_FALSE means already initialized (possibly in another mode); the
+    // thread is still apartment-initialized and usable.
+    const RPC_E_CHANGED_MODE: Hresult = -2147417850;
+    const S_FALSE: Hresult = 1;
+    const RO_INIT_APARTMENTTHREADED: i32 = 2;
+    let hr = unsafe { RoInitialize(RO_INIT_APARTMENTTHREADED) };
+    succeeded(hr) || hr == RPC_E_CHANGED_MODE || hr == S_FALSE
+}
+
+/// Raw RoInitialize result, for diagnosing apartment setup.
+pub fn initialize_sta_hr() -> i32 {
+    const RO_INIT_APARTMENTTHREADED: i32 = 2;
+    unsafe { RoInitialize(RO_INIT_APARTMENTTHREADED) }
+}
+
+/// Join the single-threaded apartment via `CoInitializeEx` (ole32). Unlike
+/// the combase import above, ole32.lib exists in the SDK, so this actually
+/// reaches COM; an STA thread has a message queue that `DeviceInformation`
+/// enumerations need pumped to progress.
+pub fn coinitialize_sta() -> bool {
+    // S_OK fresh, S_FALSE already initialized — both usable.
+    #[link(name = "ole32")]
+    extern "system" {
+        fn CoInitializeEx(reserved: *mut c_void, model: u32) -> i32;
+    }
+    const COINIT_APARTMENTTHREADED: u32 = 2;
+    let hr = unsafe { CoInitializeEx(std::ptr::null_mut(), COINIT_APARTMENTTHREADED) };
+    hr == 0 || hr == 1
+}
+
+/// Pump pending window messages without blocking, so an STA enumeration can
+/// run its completion work between polls.
+pub fn pump_messages() {
+    #[repr(C)]
+    struct Msg([u64; 8]); // MSG is 48 bytes on x64; never read back here.
+    unsafe extern "system" {
+        fn PeekMessageW(msg: *mut Msg, hwnd: *mut c_void, first: u32, last: u32, remove: u32) -> i32;
+        fn TranslateMessage(msg: *const Msg) -> i32;
+        fn DispatchMessageW(msg: *const Msg) -> i64;
+    }
+    const PM_REMOVE: u32 = 1;
+    loop {
+        let mut msg = Msg([0; 8]);
+        if unsafe { PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_REMOVE) } == 0 {
+            break;
+        }
+        unsafe {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+}
+
 pub fn initialize() -> bool {
     // RPC_E_CHANGED_MODE means the thread is already in a single-threaded
     // apartment — someone else's, and workable.

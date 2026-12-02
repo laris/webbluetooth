@@ -950,54 +950,84 @@ impl Inner {
                 return None;
             }
         };
+        tracing::warn!(sel = selector.as_str(), "p2p-patch: selector ok");
         let statics = ble::statics(
             classes::DEVICE_INFORMATION,
             interfaces::I_DEVICE_INFORMATION_STATICS,
         )?;
-        // DeviceInformation enumeration needs an apartment message pump: its
-        // completion fires on a pool thread, and inside a tokio worker (no
-        // pump) the send loses the race to task shutdown — await_operation
-        // then reports Aborted (proven live). Poll synchronously instead, as
-        // p2p-node's probes do.
-        let operation = invoke_async(&statics, slots::idevice_information_statics::FIND_ALL_ASYNC)?;
-        loop {
-            const E_ABORT: i32 = 0x80004004u32 as i32;
-            let status = unsafe {
-                let f: unsafe extern "system" fn(*mut std::ffi::c_void, *mut i32) -> i32 =
-                    operation.method(slots::iasync_info::STATUS);
-                let mut s = 0i32;
-                let hr = f(operation.as_raw(), &mut s);
-                if crate::com::succeeded(hr) {
-                    Some(s)
-                } else {
-                    None
+        tracing::warn!("p2p-patch: di statics ok");
+        // DeviceInformation enumeration needs an apartment message pump: on a
+        // pumpless thread it stays Started forever (proven live), and its
+        // completion work is delivered as window messages. Create the
+        // operation ON the pump thread too — an operation born in one
+        // apartment does not deliver work to another's queue.
+        let di_statics = statics;
+        let found = match std::thread::Builder::new()
+            .stack_size(1 << 20)
+            .spawn(move || {
+                let sta = crate::winrt::coinitialize_sta();
+                tracing::warn!(sta, "p2p-patch: probe thread alive (STA)");
+                let operation = match invoke_async(
+                    &di_statics,
+                    slots::idevice_information_statics::FIND_ALL_ASYNC,
+                ) {
+                    Some(op) => op,
+                    None => {
+                        tracing::warn!("p2p-patch: findall invoke failed on pump thread");
+                        return None;
+                    }
+                };
+                tracing::warn!("p2p-patch: findall invoked on pump thread");
+                loop {
+                    tracing::warn!("p2p-patch: poll enter");
+                    let status = unsafe {
+                        let f: unsafe extern "system" fn(*mut std::ffi::c_void, *mut i32) -> i32 =
+                            operation.method(slots::iasync_info::STATUS);
+                        let mut s = 0i32;
+                        let hr = f(operation.as_raw(), &mut s);
+                        if crate::com::succeeded(hr) {
+                            Some(s)
+                        } else {
+                            None
+                        }
+                    };
+                    tracing::warn!(?status, "p2p-patch: poll");
+                    match status {
+                        Some(0) | Some(1) => {
+                            crate::winrt::pump_messages();
+                            std::thread::sleep(std::time::Duration::from_millis(20))
+                        }
+                        Some(3) => break,
+                        other => {
+                            tracing::warn!(?other, "p2p-patch: findall poll terminal");
+                            return None;
+                        }
+                    }
                 }
-            };
-            match status {
-                Some(0) | Some(1) => std::thread::sleep(std::time::Duration::from_millis(20)),
-                Some(3) => break,
-                other => {
-                    tracing::warn!(?other, "p2p-patch: findall poll terminal");
-                    return None;
-                }
-            }
-        }
-        let found = {
-            let mut value: *mut std::ffi::c_void = std::ptr::null_mut();
-            let ok = unsafe {
-                let f: unsafe extern "system" fn(
-                    *mut std::ffi::c_void,
-                    *mut *mut std::ffi::c_void,
-                ) -> i32 = operation.method(slots::iasync_operation::GET_RESULTS);
-                crate::com::succeeded(f(operation.as_raw(), &mut value))
-            };
-            if !ok || value.is_null() {
-                tracing::warn!("p2p-patch: findall GetResults empty");
+                let value = {
+                    let mut value: *mut std::ffi::c_void = std::ptr::null_mut();
+                    let ok = unsafe {
+                        let f: unsafe extern "system" fn(
+                            *mut std::ffi::c_void,
+                            *mut *mut std::ffi::c_void,
+                        ) -> i32 = operation.method(slots::iasync_operation::GET_RESULTS);
+                        crate::com::succeeded(f(operation.as_raw(), &mut value))
+                    };
+                    if !ok || value.is_null() {
+                        tracing::warn!("p2p-patch: findall GetResults empty");
+                        return None;
+                    }
+                    unsafe { ComPtr::adopt(value) }
+                }?;
+                let _ = di_statics; // keep statics alive on this apartment thread
+                Some(value)
+            })
+            .map(|h| h.join())
+            .unwrap_or(Err(std::boxed::Box::new("spawn failed"))) {
+            Ok(Some(f)) => f,
+            _ => {
+                tracing::warn!("p2p-patch: findall probe thread gave up");
                 return None;
-            }
-            match unsafe { ComPtr::adopt(value) } {
-                Some(c) => c,
-                None => return None,
             }
         };
         tracing::warn!("p2p-patch: findall awaited");
