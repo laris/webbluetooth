@@ -26,6 +26,7 @@ name = "webbluetooth_windows"
 # No dependencies. COM is a calling convention and WinRT is a handful of
 # exports from combase.dll.
 [dependencies]
+tracing = "0.1"
 webbluetooth-core = { path = "../webbluetooth-core", version = "0.0.5" }
 futures-core      = "0.3"
 futures-channel   = { version = "0.3", features = ["std"] }

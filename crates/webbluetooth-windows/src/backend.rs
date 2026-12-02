@@ -842,6 +842,7 @@ impl Inner {
             return Ok(());
         }
         let address = self.devices.get(id, |d| d.inner.address)?;
+        tracing::warn!(id, "p2p-patch: connect start (le-record probe next)");
 
         // Against a paired dual-mode peer (e.g. a Mac),
         // FromBluetoothAddressAsync(addr) succeeds but lands on the peer's
@@ -924,6 +925,7 @@ impl Inner {
         address: u64,
     ) -> Option<(ComPtr, Vec<(BluetoothUuid, ComPtr)>)> {
         let hex = format!("{address:012x}");
+        tracing::warn!(hex, "p2p-patch: le-record probe start");
 
         let statics = ble::statics(
             classes::DEVICE_INFORMATION,
@@ -945,6 +947,7 @@ impl Inner {
                 ids.push(dev_id);
             }
         });
+        tracing::warn!(count = ids.len(), "p2p-patch: bthle records found");
 
         let le_statics = ble::statics(
             classes::BLUETOOTH_LE_DEVICE,
@@ -975,9 +978,12 @@ impl Inner {
                 continue;
             };
             if let Ok(services) = self.discover(&device).await {
+                tracing::warn!(dev_id, n = services.len(), "p2p-patch: discovery result");
                 if !services.is_empty() {
                     return Some((device, services));
                 }
+            } else {
+                tracing::warn!(dev_id, "p2p-patch: discovery failed");
             }
         }
         None
