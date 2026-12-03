@@ -457,6 +457,52 @@ impl webbluetooth_core::l2cap::PlatformChannel for Channel {
     }
 }
 
+/// Connect to `address` on `psm` and return the raw socket descriptor.
+///
+/// Unlike `open`, no reader thread is started and nothing wraps the fd: the
+/// caller owns it and must keep it open for as long as the link should live
+/// (closing it tears the LE connection down). Used for ATT PSM 0x1f, where
+/// BlueZ — not us — speaks the protocol once the kernel has brought the LE
+/// bearer up.
+pub fn connect_fd(
+    address: &str,
+    peer_address_type: &str,
+    psm: Psm,
+) -> Result<c_int, String> {
+    let bdaddr = parse_address(address)
+        .ok_or_else(|| format!("{address:?} is not a Bluetooth address"))?;
+
+    let fd = unsafe { socket(AF_BLUETOOTH, SOCK_SEQPACKET, BTPROTO_L2CAP) };
+    if fd < 0 {
+        return Err(format!(
+            "could not create an L2CAP socket (errno {})",
+            errno()
+        ));
+    }
+
+    if let Err(e) = bind_le_source(fd, 0, 0) {
+        unsafe { close(fd) };
+        return Err(format!("could not bind an LE L2CAP socket (errno {e})"));
+    }
+
+    let addr = SockAddrL2 {
+        family: AF_BLUETOOTH as u16,
+        psm: psm.to_le(),
+        bdaddr,
+        cid: 0,
+        bdaddr_type: address_type(peer_address_type == "random"),
+    };
+    let rc = unsafe { connect(fd, &addr, std::mem::size_of::<SockAddrL2>() as u32) };
+    if rc < 0 {
+        let code = errno();
+        unsafe { close(fd) };
+        return Err(format!(
+            "could not open L2CAP PSM {psm} on {address} (errno {code})"
+        ));
+    }
+    Ok(fd)
+}
+
 /// Open a channel to `address` on `psm`.
 ///
 /// The Linux path: L2CAP is an ordinary socket here, so a channel is connected

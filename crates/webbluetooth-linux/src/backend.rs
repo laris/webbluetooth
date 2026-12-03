@@ -110,6 +110,12 @@ pub struct Inner {
     /// change would invalidate the handles the caller is in the middle of
     /// being given.
     resolved_once: Mutex<HashSet<String>>,
+    /// Raw L2CAP sockets holding the LE bearer up after `connect_le_att_first`
+    /// (device path → fd), by peer address for reconnection.
+    ///
+    /// Closing one drops the LE link, so these live until the process does —
+    /// or until the same peer is reconnected over a fresh socket.
+    att_sockets: Mutex<HashMap<String, std::os::fd::RawFd>>,
 }
 
 /// A socket BlueZ handed over for unacknowledged writes.
@@ -197,6 +203,7 @@ impl Inner {
                 connected_waiters: Mutex::new(HashMap::new()),
                 write_sockets: Mutex::new(HashMap::new()),
                 resolved_once: Mutex::new(HashSet::new()),
+                att_sockets: Mutex::new(HashMap::new()),
             };
             match Bluez::new(Arc::new(Sink(weak.clone()))) {
                 Ok(bluez) => {
@@ -995,7 +1002,29 @@ impl Inner {
         let result = self
             .call(&path, interfaces::DEVICE, "Connect", vec![])
             .await;
-        result.map_err(explain_bredr_choice)?;
+        if let Err(e) = result {
+            // A Mac advertising with its public address is dual-mode and
+            // unbonded, yet BlueZ still pages it Classic-first (`br-connection-*`
+            // below), and CoreBluetooth refuses the classic page without a bond —
+            // so `Connect` can never succeed here. BlueZ ≥5.73's PreferredBearer
+            // would fix the choice; on older stacks (nano runs 5.72, where the
+            // property does not exist) the escape hatch is to bring the LE
+            // bearer up ourselves: ATT PSM 0x1f is an ordinary L2CAP socket,
+            // and once an LE link exists rule 1 of the bearer picker keeps
+            // every later `Connect` on LE. The kernel also marks the device
+            // trusted after a successful LE connect, which is what lets
+            // Apple answer our subsequent classic RFCOMM connects.
+            if !matches!(e, Error::Network(ref m) if m.contains("br-connection")) {
+                return Err(explain_bredr_choice(e));
+            }
+            self.connect_le_att_first(&path).await.map_err(explain_bredr_choice)?;
+            let _ = connected.await;
+            self.devices.update(id, |d| d.connected = true);
+            if !self.services_are_resolved(&path) {
+                let _ = timer::timeout(Duration::from_secs(20), resolved).await;
+            }
+            return Ok(());
+        }
         let _ = connected.await;
         self.devices.update(id, |d| d.connected = true);
 
@@ -1012,6 +1041,39 @@ impl Inner {
         self.object(path)
             .and_then(|o| o.bool(interfaces::DEVICE, "ServicesResolved"))
             .unwrap_or(false)
+    }
+
+    /// Bring the LE bearer up by connecting ATT directly (L2CAP PSM 0x1f),
+    /// bypassing BlueZ's bearer picker entirely. See the call site: this is
+    /// the fallback for peers BlueZ insists on paging Classic first.
+    async fn connect_le_att_first(&self, path: &str) -> Result<()> {
+        let object = self
+            .object(path)
+            .ok_or_else(|| Error::InvalidState("the device left the tree".into()))?;
+        let address = object
+            .string(interfaces::DEVICE, "Address")
+            .ok_or_else(|| Error::InvalidState("the device has no address".into()))?;
+        let address_type = object
+            .string(interfaces::DEVICE, "AddressType")
+            .unwrap_or_else(|| "public".into());
+        drop(object);
+
+        const ATT_PSM: crate::l2cap::Psm = 0x001f;
+        let fd = crate::l2cap::connect_fd(&address, &address_type, ATT_PSM)
+            .map_err(|e| Error::Network(format!("LE-only connect failed: {e}")))?;
+
+        // The fd is what holds the LE link up; nothing else keeps the ACL
+        // alive once the kernel finishes connecting. Replace any socket left
+        // from an earlier attempt (closing it dropped that link anyway).
+        let previous = self
+            .att_sockets
+            .lock()
+            .unwrap()
+            .insert(address.clone(), fd);
+        if let Some(old) = previous {
+            unsafe { crate::sys::close(old) };
+        }
+        Ok(())
     }
 
     pub fn disconnect(&self, id: &str) {
