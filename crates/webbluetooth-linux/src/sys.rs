@@ -34,6 +34,7 @@ pub const BDADDR_LE_RANDOM: u8 = 2;
 pub const SHUT_RDWR: c_int = 2;
 /// `EINTR` — a syscall interrupted by a signal, which is a retry not a failure.
 pub const EINTR: i32 = 4;
+pub const EADDRINUSE: i32 = 98;
 /// Something else already holds the resource — see `gatt::connect_error`.
 pub const EBUSY: i32 = 16;
 /// How Linux reports the peer closing an RFCOMM channel with a DISC frame.
@@ -322,6 +323,28 @@ pub fn bind_le_source(fd: c_int, psm: u16, cid: u16) -> Result<(), i32> {
         return Err(errno());
     }
     Ok(())
+}
+
+/// The default adapter's own BD_ADDR, via an unbound RFCOMM socket +
+/// `getsockname` (the kernel answers with the primary controller's address).
+/// All-zero when it cannot be determined.
+pub fn local_bdaddr() -> [u8; 6] {
+    let fd = unsafe { crate::sys::socket(AF_BLUETOOTH, SOCK_STREAM, BTPROTO_RFCOMM) };
+    if fd < 0 {
+        return [0; 6];
+    }
+    let mut addr = SockAddrRc {
+        family: 0,
+        bdaddr: [0; 6],
+        channel: 0,
+    };
+    let mut len = core::mem::size_of::<SockAddrRc>() as u32;
+    let rc = unsafe { getsockname(fd, (&raw mut addr).cast(), &mut len) };
+    unsafe { close(fd) };
+    if rc < 0 {
+        return [0; 6];
+    }
+    addr.bdaddr
 }
 
 #[cfg(test)]

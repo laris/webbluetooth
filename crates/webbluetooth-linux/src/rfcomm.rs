@@ -3,7 +3,7 @@
 use crate::sys::{
     accept, bind, close, connect, errno, format_address, listen as sys_listen, parse_address, read,
     set_classic_security, shutdown, socket, write, SockAddrRc, AF_BLUETOOTH, BDADDR_ANY,
-    BTPROTO_RFCOMM, ECONNRESET, EINTR, SHUT_RDWR, SOCK_STREAM,
+    BTPROTO_RFCOMM, EADDRINUSE, ECONNRESET, EINTR, SHUT_RDWR, SOCK_STREAM,
 };
 use futures_channel::mpsc;
 use futures_core::Stream;
@@ -308,20 +308,49 @@ pub fn listen(channel: u8) -> webbluetooth_core::Result<RfcommListener> {
         )));
     }
     let socket = Arc::new(Socket(fd));
-    let address = SockAddrRc {
+    // A bound `/dev/rfcommN` device (rfcomm bind) holds the channel on the
+    // adapter's own address, and the kernel then refuses an ANY-address bind
+    // for it with EADDRINUSE — even though the socket-bind namespace and the
+    // device-table are separate. Probing the local NIC address first lets a
+    // server keep listening where `rfkill`-era tooling left a device behind;
+    // if that too is taken, fall back to ANY so multi-adapter hosts still
+    // accept on every interface.
+    let mut address = SockAddrRc {
         family: AF_BLUETOOTH as u16,
         bdaddr: BDADDR_ANY,
         channel,
     };
-    if unsafe {
+    let mut bound = unsafe {
         bind(
             fd,
             (&raw const address).cast(),
             std::mem::size_of::<SockAddrRc>() as u32,
         )
-    } < 0
-        || unsafe { sys_listen(fd, 8) } < 0
-    {
+    };
+    if bound < 0 && errno() == EADDRINUSE {
+        let nic = crate::sys::local_bdaddr();
+        if nic != [0; 6] && nic != BDADDR_ANY {
+            address.bdaddr = nic;
+            bound = unsafe {
+                bind(
+                    fd,
+                    (&raw const address).cast(),
+                    std::mem::size_of::<SockAddrRc>() as u32,
+                )
+            };
+            if bound < 0 {
+                address.bdaddr = BDADDR_ANY;
+                bound = unsafe {
+                    bind(
+                        fd,
+                        (&raw const address).cast(),
+                        std::mem::size_of::<SockAddrRc>() as u32,
+                    )
+                };
+            }
+        }
+    }
+    if bound < 0 || unsafe { sys_listen(fd, 8) } < 0 {
         return Err(webbluetooth_core::Error::Network(format!(
             "could not bind RFCOMM channel {channel} (errno {})",
             errno()
