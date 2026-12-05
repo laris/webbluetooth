@@ -119,15 +119,11 @@ impl ProfileRegistration {
         let mut options = vec![
             ("Name".into(), Value::Str("webbluetooth".into())),
             ("Role".into(), Value::Str("server".into())),
-            (
-                "RequireAuthentication".into(),
-                Value::Bool(matches!(
-                    security,
-                    ClassicSecurity::Authentication
-                        | ClassicSecurity::Encryption
-                        | ClassicSecurity::SecureEncryption
-                )),
-            ),
+            // Version 0x0103 mirrors the proven python p2p-spp-hold.py holder;
+            // BlueZ keys off it when synthesizing the SDP record (without it
+            // the record can come out with RFCOMM channel 0 and never routes
+            // a NewConnection).
+            ("Version".into(), Value::Uint16(0x0103)),
             ("RequireAuthorization".into(), Value::Bool(false)),
         ];
         if transport.channel().is_some() {
