@@ -315,18 +315,21 @@ impl crate::dbus::connection::ObjectHandler for ProfileHandler {
 impl ProfileHandler {
     fn new_connection(&self, call: &Message) -> std::result::Result<Vec<Value>, (String, String)> {
         let fd_index = call.body.get(1).and_then(Value::as_u64).ok_or_else(|| {
+            eprintln!("[nc] no FD in body; body.len={} body={:?}", call.body.len(), call.body);
             (
                 "org.bluez.Error.Rejected".into(),
                 "NewConnection did not carry an FD".into(),
             )
         })? as usize;
         let original_fd = *call.received_fds.get(fd_index).ok_or_else(|| {
+            eprintln!("[nc] fd_index={fd_index} but received_fds.len={}", call.received_fds.len());
             (
                 "org.bluez.Error.Rejected".into(),
                 "NewConnection FD index was invalid".into(),
             )
         })?;
         let fd = crate::dbus::fds::duplicate(original_fd).map_err(|error| {
+            eprintln!("[nc] duplicate failed: {error}");
             (
                 "org.bluez.Error.Rejected".into(),
                 format!("could not duplicate NewConnection FD: {error}"),
@@ -354,6 +357,7 @@ impl ProfileHandler {
                 )))
             }
         };
+        eprintln!("[nc] sending result ok={} to tx", result.is_ok());
         self.tx.unbounded_send(result).map_err(|_| {
             (
                 "org.bluez.Error.Rejected".into(),
