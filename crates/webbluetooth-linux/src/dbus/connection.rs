@@ -541,6 +541,10 @@ fn attach(shared: &Arc<Shared>, message: &mut Message, fds: Vec<std::os::fd::Raw
 
 /// Run the handler for one inbound method call and send its reply.
 fn answer(shared: &Arc<Shared>, message: Message) {
+    eprintln!(
+        "[dbg] MethodCall path={:?} interface={:?} member={:?} bodylen={}",
+        message.path, message.interface, message.member, message.body.len()
+    );
     let path = message.path.clone().unwrap_or_default();
     let handler = {
         let objects = shared.objects.lock().unwrap();
