@@ -109,7 +109,14 @@ impl ProfileRegistration {
             transport,
         });
         bluez.export(&path, handler);
-        let options = Value::dict([
+        // For the plain RFCOMM transport (no pinned channel), OMIT the
+        // handcrafted ServiceRecord and Channel options so BlueZ synthesizes
+        // the SDP record itself and assigns a real server channel. A
+        // handcrafted record that publishes channel 0 is invalid: BlueZ never
+        // delivers a NewConnection and a Windows peer's writes stall. This
+        // mirrors the proven python p2p-spp-hold.py holder (register with just
+        // Name/Role/RequireAuthorization and let BlueZ pick the channel).
+        let mut options = vec![
             ("Name".into(), Value::Str("webbluetooth".into())),
             ("Role".into(), Value::Str("server".into())),
             (
@@ -122,15 +129,19 @@ impl ProfileRegistration {
                 )),
             ),
             ("RequireAuthorization".into(), Value::Bool(false)),
-            (
+        ];
+        if transport.channel().is_some() {
+            // Explicitly pinned channel: hand BlueZ a record that carries it.
+            options.push((
                 "ServiceRecord".into(),
                 Value::bytes(&service_record(service, transport)),
-            ),
-            (
+            ));
+            options.push((
                 "Channel".into(),
                 Value::Uint16(transport.channel().unwrap_or(0) as u16),
-            ),
-        ]);
+            ));
+        }
+        let options = Value::dict(options);
         bluez
             .call(
                 "/org/bluez",
