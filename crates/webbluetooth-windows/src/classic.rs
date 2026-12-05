@@ -73,9 +73,15 @@ impl Channel {
             return Err(format!("could not create RFCOMM socket: {}", last_error()));
         }
         let socket = unsafe { std::net::TcpStream::from_raw_socket(raw as RawSocket) };
+        // SOCKADDR_BTH.btAddr stores the 48-bit BD_ADDR as a little-endian u64
+        // (bytes reversed vs the "AA:BB:CC:DD:EE:FF" string). parse_address
+        // builds the big-endian "string order" value, so we must swap here;
+        // otherwise connect() fails with WSAEADDRNOTAVAIL (10049) even though
+        // the address string is valid. Verified: string-order -> 10049,
+        // byte-swapped -> reaches the peer (connects/10060 timeout, not 10049).
         let address = SockAddrBth {
             address_family: AF_BTH as u16,
-            bt_addr,
+            bt_addr: bt_addr.swap_bytes(),
             service_class_id,
             port: channel as u32,
         };
