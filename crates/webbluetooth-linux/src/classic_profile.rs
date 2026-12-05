@@ -109,6 +109,12 @@ impl ProfileRegistration {
             transport,
         });
         bluez.export(&path, handler);
+        // Claim a well-known bus name exactly like the proven python
+        // p2p-spp-hold.py holder (bus_own_name "dev.bt.P2PSpp"). BlueZ's
+        // ProfileManager records the sender and calls the profile back on that
+        // name; owning a well-known name (not just the auto unique name)
+        // matches the semantics that route NewConnection reliably.
+        let _ = bluez.connection().request_name("dev.bt.P2PSpp");
         // For the plain RFCOMM transport (no pinned channel), OMIT the
         // handcrafted ServiceRecord and Channel options so BlueZ synthesizes
         // the SDP record itself and assigns a real server channel. A
