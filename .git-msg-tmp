@@ -1,9 +1,9 @@
-Read UUID bytes through NSData instead of -data
+Publish only the private service class
 
-IOBluetoothSDPUUID does not declare -data. Sending it raised an
-unrecognised-message exception, and a raised Objective-C exception aborts
-the process, which is what the inbound listener kept dying of.
+Listing the stock SPP class beside our own lets bluetoothd's
+SerialPortProfile claim the record: it accepts the inbound channel and
+forwards the bytes to its private pseudo-terminal, so the channel-open
+notification belongs to no application and never fires.
 
-The class is an NSData subclass, so bytes/length give the same values.
-Also pass the 32-bit `unsigned` length that uuidWithBytes:length: takes
-rather than a usize.
+With the private class alone, nothing in the daemon owns the channel and
+the listener registered for it is the one that hears it.

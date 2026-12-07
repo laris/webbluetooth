@@ -66,7 +66,6 @@ pub fn publish(service_uuid: &str, name: &str) -> webbluetooth_core::Result<Publ
     // Naming it makes the notification and the record agree.
     const CHANNEL: u8 = 1;
 
-    let spp = unsafe { uuid16(0x1101) };
     let p2p = unsafe { uuid128(service_uuid)? };
     let l2cap = unsafe { uuid16(0x0100) };
     let rfcomm = unsafe { uuid16(0x0003) };
@@ -84,9 +83,17 @@ pub fn publish(service_uuid: &str, name: &str) -> webbluetooth_core::Result<Publ
         Ok(plist_base64(core::slice::from_raw_parts(bytes, len)))
     };
 
-    let (spp_b64, p2p_b64) = (b64(&spp)?, b64(&p2p)?);
+    let p2p_b64 = b64(&p2p)?;
     let (l2cap_b64, rfcomm_b64) = (b64(&l2cap)?, b64(&rfcomm)?);
-    tracing::info!(spp = %spp_b64, p2p = %p2p_b64, "sdp: encoded service class bytes");
+    tracing::info!(p2p = %p2p_b64, "sdp: encoded service class bytes");
+
+    // The service class list carries **only** the private class. Listing the
+    // stock SPP class (`1101`) alongside it makes bluetoothd's own
+    // `SerialPortProfile` claim the record: it accepts the inbound channel and
+    // hands the bytes to its private pseudo-terminal, so the channel-open
+    // notification we registered never fires (measured — the daemon logs
+    // `SerialPortProfile RFCOMM Connection Successful` at the moment the peer's
+    // dial opens).
 
     let text = format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -95,7 +102,6 @@ pub fn publish(service_uuid: &str, name: &str) -> webbluetooth_core::Result<Publ
 <dict>
 	<key>0001 - ServiceClassIDList</key>
 	<array>
-		<data>{spp_b64}</data>
 		<data>{p2p_b64}</data>
 	</array>
 	<key>0004 - ProtocolDescriptorList</key>
@@ -135,7 +141,7 @@ pub fn publish(service_uuid: &str, name: &str) -> webbluetooth_core::Result<Publ
 	<key>0009 - BluetoothProfileDescriptorList</key>
 	<array>
 		<array>
-			<data>{spp_b64}</data>
+			<data>{p2p_b64}</data>
 			<dict>
 				<key>DataElementSize</key><integer>2</integer>
 				<key>DataElementType</key><integer>1</integer>
