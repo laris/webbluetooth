@@ -89,7 +89,9 @@ pub fn publish(service_uuid: &str, name: &str) -> webbluetooth_core::Result<Publ
         // header recommends it over `+withType:…` precisely because the latter
         // does no error checking. An `NSNumber` becomes an unsigned integer.
         let number: Id = crate::msg_send![require_class(c"NSNumber"), numberWithUnsignedChar: channel];
+        tracing::info!(number_null = number.is_null(), "sdp: number built");
         let e: Id = crate::msg_send![cls, withElementValue: number];
+        tracing::info!(element_null = e.is_null(), "sdp: channel element built");
         Retained::retain(e).ok_or_else(|| Error::Network("could not build the channel element".into()))?
     };
 
