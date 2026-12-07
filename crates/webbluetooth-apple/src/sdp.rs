@@ -63,12 +63,14 @@ pub fn publish(service_uuid: &str, name: &str) -> webbluetooth_core::Result<Publ
     // Stock SPP (0x1101) first: bluetoothd's SerialPortProfile claims it, so the
     // record stays findable to peers that dial SPP. Our own class second, which
     // bluetoothd does not claim, so the channel falls through to the listener.
+    tracing::info!("sdp: building service classes");
     let classes: [Retained; 2] = [
         uuid16(0x1101),
         uuid128(service_uuid).ok_or_else(|| {
             Error::Network(format!("{service_uuid:?} is not a 128-bit UUID"))
         })?,
     ];
+    tracing::info!("sdp: classes built");
     let l2cap = uuid16(0x0100);
     let rfcomm = uuid16(0x0003);
     let class_ptrs: [Id; 2] = [classes[0].as_ptr(), classes[1].as_ptr()];
@@ -77,6 +79,7 @@ pub fn publish(service_uuid: &str, name: &str) -> webbluetooth_core::Result<Publ
     // Bluetooth cycle; asking for it explicitly makes the notification and the
     // record agree instead of relying on the assignment.
     let channel: u8 = 1;
+    tracing::info!("sdp: building channel element");
     let channel_element = unsafe {
         let cls = require_class(c"IOBluetoothSDPDataElement");
         if cls.is_null() {
@@ -97,6 +100,8 @@ pub fn publish(service_uuid: &str, name: &str) -> webbluetooth_core::Result<Publ
             return Err(Error::Network("NSMutableDictionary/NSArray unavailable".into()));
         }
         let dict: Id = crate::msg_send![dict_cls, dictionary];
+        crate::msg_send_void![dict, init];
+        tracing::info!("sdp: dict built");
         let class_list: Id = crate::msg_send![array_cls, arrayWithObjects: class_ptrs.as_ptr(), count: 2usize];
         // protocol descriptor list: [ [ L2CAP ], [ RFCOMM, channel ] ]
         let l2cap_ptr = l2cap.as_ptr();
@@ -123,6 +128,7 @@ pub fn publish(service_uuid: &str, name: &str) -> webbluetooth_core::Result<Publ
             cls,
             publishedServiceRecordWithDictionary: dict.as_ptr()
         ];
+        tracing::info!(record_null = r.is_null(), service = %service_uuid, "publishedServiceRecordWithDictionary returned");
         Retained::retain(r)
             .ok_or_else(|| Error::Network(format!("IOBluetooth refused to publish {service_uuid}")))?
     };

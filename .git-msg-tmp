@@ -1,7 +1,4 @@
-Build the SDP record as an object graph
+sdp: log each construction step
 
-The plist dictionary form loses the service class: the published record
-carried only the stock SPP class, and the private class came out with
-the wrong bytes. Build the record the way aio-rfcomm does instead, from
-IOBluetoothSDPUUID objects, and name the RFCOMM channel explicitly so the
-record and the channel-open notification agree on one number.
+Temporary diagnostics: the object-graph build aborts the listener thread
+with an Objective-C exception and the log does not say which call.
