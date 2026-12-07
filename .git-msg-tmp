@@ -1,5 +1,9 @@
-scripts: deploy the agent to m4
+Publish under a service id bluetoothd does not claim
 
-Writes an LF-only helper that installs the zigbuild artifact into the
-signed app bundle, re-signs with the stable requirement docs/15 requires,
-and restarts the GUI LaunchAgent.
+With the stock SPP UUID, bluetoothd's SerialPortProfile treats the record
+as its own: it accepts the inbound RFCOMM channel and forwards the bytes
+to its internal pseudo-terminal, so no channel is ever left for
+IOBluetooth to announce and the application cannot write back.
+
+Publish under the agent's own RFCOMM service id instead, and arm the
+channel-open notification on the channel the record reports.

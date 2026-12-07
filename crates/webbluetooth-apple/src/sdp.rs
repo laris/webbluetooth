@@ -23,6 +23,19 @@ use crate::objc::{self, require_class, Id, Retained};
 /// Attribute numbers follow the Bluetooth SIG: 0x0001 service class list,
 /// 0x0004 protocol descriptor list, 0x0100 service name. No RFCOMM channel is
 /// pinned — the system assigns one (see the module docs).
+///
+/// The service class is a **private** UUID, not the stock SPP one. With
+/// `00001101`, bluetoothd's built-in `SerialPortProfile` treats the record as
+/// its own: it accepts the inbound RFCOMM channel itself and the bytes go to
+/// its internal pseudo-terminal (measured: `SerialPortProfile RFCOMM
+/// Connection Successful`, then `BTLocalIncomingSerialPort found Pseudo Term`,
+/// and our channel-open notification never fires — no channel is left for
+/// IOBluetooth to report). Under a UUID bluetoothd does not claim, the channel
+/// falls through to the IOBluetooth listener instead.
+///
+/// `u6P5xU4tWoacex0Ob1pLPQ==` is the raw 128-bit bytes of
+/// B7A3F9C5-4E2D-5A86-9C7B-1D0E6F5A4B3D, the custom service id the agent
+/// advertises for its SPP plane.
 /// A Serial Port Profile record as an Apple service dictionary (XML plist).
 ///
 /// UUIDs and fixed-size integers are raw base64 `<data>` blobs, not strings: this
@@ -38,7 +51,7 @@ const SPP_RECORD_PLIST: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 	<key>0001 - ServiceClassIDList</key>
 	<array>
 		<data>
-		t6P5xU4tWoacex0Ob1pLPA==
+		u6P5xU4tWoacex0Ob1pLPQ==
 		</data>
 	</array>
 	<key>0004 - ProtocolDescriptorList</key>
