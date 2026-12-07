@@ -1,6 +1,0 @@
-Build the channel element with withElementValue:
-
-dataElementWithType:sizeDescriptor:value: does not exist on
-IOBluetoothSDPDataElement; the message was unrecognised and the raised
-Objective-C exception aborted the listener thread. The header names
-+withElementValue: as the supported constructor, so pass an NSNumber.

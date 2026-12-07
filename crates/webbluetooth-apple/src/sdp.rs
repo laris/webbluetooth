@@ -76,7 +76,7 @@ pub fn publish(service_uuid: &str, name: &str) -> webbluetooth_core::Result<Publ
     let class_ptrs: [Id; 2] = [classes[0].as_ptr(), classes[1].as_ptr()];
 
     // Channel 1 is what macOS assigns to the first record published after a
-    // Bluetooth cycle; asking for it explicitly makes the notification and the
+    // Bluetooth cycle; naming it explicitly makes the notification and the
     // record agree instead of relying on the assignment.
     let channel: u8 = 1;
     tracing::info!("sdp: building channel element");
@@ -93,29 +93,69 @@ pub fn publish(service_uuid: &str, name: &str) -> webbluetooth_core::Result<Publ
         Retained::retain(e).ok_or_else(|| Error::Network("could not build the channel element".into()))?
     };
 
+    // Built in the **dictionary** form, not the object-graph form: the same
+    // record as objects published as nil (measured), while this form publishes.
+    // The dictionary exists, though, because `dataElementValue` is what turns a
+    // UUID object into the bytes the encoder wants — the earlier plist hardcoded
+    // those bytes and got the 128-bit class wrong.
     let dict = unsafe {
         let dict_cls = require_class(c"NSMutableDictionary");
+        let data_cls = require_class(c"NSData");
         let array_cls = require_class(c"NSArray");
-        if dict_cls.is_null() || array_cls.is_null() {
-            return Err(Error::Network("NSMutableDictionary/NSArray unavailable".into()));
+        let element_cls = require_class(c"IOBluetoothSDPDataElement");
+        if dict_cls.is_null() || array_cls.is_null() || element_cls.is_null() || data_cls.is_null() {
+            return Err(Error::Network("a Foundation class the record needs is unavailable".into()));
         }
         let dict: Id = crate::msg_send![dict_cls, dictionary];
         crate::msg_send_void![dict, init];
-        tracing::info!("sdp: dict built");
-        let class_list: Id = crate::msg_send![array_cls, arrayWithObjects: class_ptrs.as_ptr(), count: 2usize];
-        // protocol descriptor list: [ [ L2CAP ], [ RFCOMM, channel ] ]
-        let l2cap_ptr = l2cap.as_ptr();
-        let l2cap_layer: Id = crate::msg_send![array_cls, arrayWithObjects: &l2cap_ptr as *const Id, count: 1usize];
-        let rfcomm_pair: [Id; 2] = [rfcomm.as_ptr(), channel_element.as_ptr()];
-        let rfcomm_layer: Id = crate::msg_send![array_cls, arrayWithObjects: rfcomm_pair.as_ptr(), count: 2usize];
-        let layers: [Id; 2] = [l2cap_layer, rfcomm_layer];
-        let protocol_list: Id = crate::msg_send![array_cls, arrayWithObjects: layers.as_ptr(), count: 2usize];
-        crate::msg_send_void![dict, setObject: class_list, forKey: key(0x0001)];
-        crate::msg_send_void![dict, setObject: protocol_list, forKey: key(0x0004)];
+
+        // One attribute: its object value wrapped into the "DataElementValue"
+        // dictionary the encoder reads.
+        let attribute = |value: Id| -> Id {
+            let d: Id = crate::msg_send![dict_cls, dictionary];
+            crate::msg_send_void![d, init];
+            crate::msg_send_void![d, setObject: value, forKey: key_str("DataElementValue")];
+            d
+        };
+        let uuid_bytes = |uuid: Id| -> Retained {
+            let v: Id = crate::msg_send![uuid, dataElementValue];
+            Retained::retain(v).expect("IOBluetoothSDPUUID.dataElementValue returns data")
+        };
+        let data_array = |values: &[Retained]| -> Id {
+            let arr: Id = crate::msg_send![array_cls, array];
+            for v in values {
+                crate::msg_send_void![arr, addObject: v.as_ptr()];
+            }
+            arr
+        };
+
+        let spp_bytes = uuid_bytes(class_ptrs[0].cast());
+        let p2p_bytes = uuid_bytes(class_ptrs[1].cast());
+        tracing::info!(
+            spp_len = crate::msg_send_t![usize; spp_bytes.as_ptr(), length],
+            p2p_len = crate::msg_send_t![usize; p2p_bytes.as_ptr(), length],
+            "sdp: encoded service class bytes"
+        );
+        let class_list = data_array(&[spp_bytes, p2p_bytes]);
+
+        let l2cap_bytes = uuid_bytes(l2cap.as_ptr());
+        let rfcomm_bytes = uuid_bytes(rfcomm.as_ptr());
+        let l2cap_layer = data_array(&[l2cap_bytes]);
+        let rfcomm_layer: Id = crate::msg_send![array_cls, array];
+        crate::msg_send_void![rfcomm_layer, addObject: attribute(rfcomm_bytes.as_ptr())];
+        crate::msg_send_void![rfcomm_layer, addObject: attribute(channel_element.as_ptr())];
+        let layers: Id = crate::msg_send![array_cls, array];
+        crate::msg_send_void![layers, addObject: l2cap_layer];
+        crate::msg_send_void![layers, addObject: rfcomm_layer];
+
+        crate::msg_send_void![dict, setObject: attribute(class_list), forKey: key(0x0001)];
+        crate::msg_send_void![dict, setObject: attribute(layers), forKey: key(0x0004)];
         let name_obj: Id = crate::msg_send![require_class(c"NSString"), stringWithUTF8String: name.as_ptr() as *const std::ffi::c_char];
         if !name_obj.is_null() {
-            crate::msg_send_void![dict, setObject: name_obj, forKey: key(0x0100)];
+            crate::msg_send_void![dict, setObject: attribute(name_obj), forKey: key(0x0100)];
         }
+        tracing::info!("sdp: dict built");
+        let _ = (data_cls, element_cls);
         Retained::retain(dict).ok_or_else(|| Error::Network("could not build the record".into()))?
     };
 
@@ -176,6 +216,15 @@ fn key(id: u16) -> Id {
         let hex = format!("{id:04X}\0");
         let s: Id = crate::msg_send![cls, stringWithUTF8String: hex.as_ptr() as *const std::ffi::c_char];
         s
+    }
+}
+
+/// A literal `NSString` for a dictionary key.
+fn key_str(text: &str) -> Id {
+    let c = std::ffi::CString::new(text).expect("key has no interior NUL");
+    unsafe {
+        let cls = require_class(c"NSString");
+        crate::msg_send![cls, stringWithUTF8String: c.as_ptr()]
     }
 }
 
