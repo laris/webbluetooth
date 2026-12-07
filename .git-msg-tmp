@@ -1,9 +1,7 @@
-Publish under a service id bluetoothd does not claim
+Publish both service classes in one record
 
-With the stock SPP UUID, bluetoothd's SerialPortProfile treats the record
-as its own: it accepts the inbound RFCOMM channel and forwards the bytes
-to its internal pseudo-terminal, so no channel is ever left for
-IOBluetooth to announce and the application cannot write back.
-
-Publish under the agent's own RFCOMM service id instead, and arm the
-channel-open notification on the channel the record reports.
+A record under the private id alone is not found by the dialer's stock
+SPP query, and a record under stock SPP alone is claimed by bluetoothd's
+own SerialPortProfile. Listing both classes on one record keeps the
+service discoverable either way while the private class is what the
+application's dialer asks for.
