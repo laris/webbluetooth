@@ -197,12 +197,77 @@ pub fn pump_messages() {
     }
 }
 
+/// Process-wide COM security bootstrap.
+///
+/// An unpackaged desktop process that never calls `CoInitializeSecurity` leaves
+/// COM with *no* process security descriptor. WinRT Bluetooth calls that need to
+/// broker consent (and, empirically, several ordinary ATT operations) then start
+/// an `IAsyncOperation` that never completes: the call returns, the handler is
+/// never invoked, and the caller times out with no error. The symptom is
+/// indistinguishable from a dead link.
+///
+/// `EOAC_NONE` + `RPC_C_AUTHN_LEVEL_DEFAULT` + `RPC_C_IMP_LEVEL_IDENTIFY` is the
+/// pairing Microsoft documents for desktop hosts that only make outbound calls
+/// and need no inbound impersonation. It must run before any `RoInitialize`.
+///
+/// Idempotent by construction: after the first successful call COM rejects a
+/// second one with `RPC_E_TOO_LATE`, which we treat as success.
+#[cfg(windows)]
+fn co_initialize_security() {
+    #[link(name = "ole32")]
+    unsafe extern "system" {
+        fn CoInitializeSecurity(
+            p_sec_desc: *mut c_void,
+            c_auth_svc: i32,
+            as_auth_svc: *mut c_void,
+            reserved1: *mut c_void,
+            dw_authn_level: u32,
+            dw_imp_level: u32,
+            p_auth_list: *mut c_void,
+            dw_capabilities: u32,
+            reserved3: *mut c_void,
+        ) -> Hresult;
+    }
+    const RPC_C_AUTHN_LEVEL_DEFAULT: u32 = 0;
+    const RPC_C_IMP_LEVEL_IDENTIFY: u32 = 2;
+    const EOAC_NONE: u32 = 0;
+    const RPC_E_TOO_LATE: Hresult = -2147417831;
+    let hr = unsafe {
+        CoInitializeSecurity(
+            std::ptr::null_mut(),
+            -1,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            RPC_C_AUTHN_LEVEL_DEFAULT,
+            RPC_C_IMP_LEVEL_IDENTIFY,
+            std::ptr::null_mut(),
+            EOAC_NONE,
+            std::ptr::null_mut(),
+        )
+    };
+    if !succeeded(hr) && hr != RPC_E_TOO_LATE {
+        // Not fatal: a host that already set process security keeps working.
+        tracing::warn!(hr, "CoInitializeSecurity failed; ATT operations may stall");
+    }
+}
+
+#[cfg(not(windows))]
+fn co_initialize_security() {}
+
 pub fn initialize() -> bool {
-    // RPC_E_CHANGED_MODE means the thread is already in a single-threaded
-    // apartment — someone else's, and workable.
+    // Order matters: CoInitializeSecurity rejects a process that has not
+    // initialised COM yet (CO_E_NOTINITIALIZED, 0x800401F0). Apartment init
+    // first, then lock process security.
+    //
+    // A library must not install a message pump, so the apartment is the
+    // free-threaded one.
     const RPC_E_CHANGED_MODE: Hresult = -2147417850;
     let hr = unsafe { RoInitialize(RO_INIT_MULTITHREADED) };
-    succeeded(hr) || hr == RPC_E_CHANGED_MODE
+    let apartment = succeeded(hr) || hr == RPC_E_CHANGED_MODE;
+    if apartment {
+        co_initialize_security();
+    }
+    apartment
 }
 
 pub fn uninitialize() {

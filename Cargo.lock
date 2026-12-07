@@ -3868,6 +3868,7 @@ dependencies = [
  "futures-core",
  "futures-executor",
  "futures-util",
+ "tracing",
  "webbluetooth-core",
  "windows-sys 0.59.0",
 ]
