@@ -121,10 +121,11 @@ pub fn publish(service_uuid: &str, name: &str) -> webbluetooth_core::Result<Publ
             d
         };
         let uuid_bytes = |uuid: Id| -> Retained {
-            tracing::info!(uuid = uuid as usize, "sdp: requesting dataElementValue");
-            let v: Id = crate::msg_send![uuid, dataElementValue];
-            tracing::info!(data_null = v.is_null(), "sdp: dataElementValue returned");
-            Retained::retain(v).expect("IOBluetoothSDPUUID.dataElementValue returns data")
+            // IOBluetoothSDPUUID is an NSData subclass, so its own bytes are the
+            // element value in the order the encoder expects.
+            let v: Id = crate::msg_send![uuid, data];
+            tracing::info!(data_null = v.is_null(), "sdp: uuid bytes taken");
+            Retained::retain(v).expect("IOBluetoothSDPUUID.data returns data")
         };
         let data_array = |values: &[Retained]| -> Id {
             let arr: Id = crate::msg_send![array_cls, array];
