@@ -42,7 +42,9 @@ pub fn query(address: &str, service: BluetoothUuid) -> Result<Vec<SdpServiceReco
 }
 
 fn query_connected(fd: i32, service: BluetoothUuid) -> Result<Vec<SdpServiceRecord>, String> {
-    let mut transaction = 1u16;
+    // Transaction IDs start at 0, as sdptool's do. Windows answers a
+    // non-zero first request with an error PDU, so this is not cosmetic.
+    let mut transaction = 0u16;
     let mut continuation = Vec::new();
     let mut records = Vec::new();
     loop {
@@ -67,12 +69,26 @@ fn query_connected(fd: i32, service: BluetoothUuid) -> Result<Vec<SdpServiceReco
     }
 }
 
+/// A `ServiceSearchAttributeRequest` in the order the spec (and sdptool) use:
+///
+/// ```text
+/// ServiceSearchPattern  (DataElementSequence of UUIDs)
+/// MaximumAttributeByteCount (uint16)
+/// AttributeIDList       (DataElementSequence of AttributeIDRange)
+/// ContinuationState     (length byte + bytes)
+/// ```
+///
+/// The maximum-byte-count field sits **between** the pattern and the attribute
+/// list. Putting it after the list — or omitting it — is answered with
+/// `SDP_ERROR_INVALID_SYNTAX` (0x01/0x0003), which surfaced as "invalid SDP
+/// response PDU" because only 0x07 was accepted.
 fn request(transaction: u16, service: BluetoothUuid, continuation: &[u8]) -> Vec<u8> {
     let uuid = uuid_element(service);
     let mut search_pattern = vec![0x35, uuid.len() as u8];
     search_pattern.extend_from_slice(&uuid);
-    let attribute_range = [0x35, 0x05, 0x0a, 0x00, 0x00, 0xff, 0xff];
     let mut parameters = search_pattern;
+    parameters.extend_from_slice(&0xFFFFu16.to_be_bytes());
+    let attribute_range = [0x35, 0x05, 0x0a, 0x00, 0x00, 0xff, 0xff];
     parameters.extend_from_slice(&attribute_range);
     parameters.push(continuation.len() as u8);
     parameters.extend_from_slice(continuation);
@@ -98,8 +114,29 @@ fn uuid_element(service: BluetoothUuid) -> Vec<u8> {
 }
 
 fn response_payload(response: &[u8], transaction: u16) -> Result<(&[u8], Vec<u8>), String> {
-    if response.len() < 5 || response[0] != SERVICE_SEARCH_ATTRIBUTE_RESPONSE {
-        return Err("invalid SDP response PDU".into());
+    if response.len() < 5 {
+        return Err(format!("truncated SDP response ({} bytes)", response.len()));
+    }
+    // Report the peer's own error PDU instead of calling it "invalid": an SDP
+    // ErrorResponse (0x01) carries the reason code the peer chose.
+    if response[0] == 0x01 && response.len() >= 7 {
+        let code = u16::from_be_bytes([response[5], response[6]]);
+        let name = match code {
+            0x0001 => "invalid SDP version",
+            0x0002 => "invalid service record handle",
+            0x0003 => "invalid syntax",
+            0x0004 => "invalid PDU size",
+            0x0005 => "invalid continuation state",
+            _ => "unknown SDP error",
+        };
+        return Err(format!("peer answered SDP error 0x{code:04x} ({name})"));
+    }
+    if response[0] != SERVICE_SEARCH_ATTRIBUTE_RESPONSE {
+        return Err(format!(
+            "unexpected SDP PDU type 0x{:02x} ({} bytes)",
+            response[0],
+            response.len()
+        ));
     }
     if u16::from_be_bytes([response[1], response[2]]) != transaction {
         return Err("unexpected SDP transaction ID".into());
