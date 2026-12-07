@@ -1,10 +1,5 @@
-Accept inbound RFCOMM channels so mac can answer
+scripts: deploy the agent to m4
 
-Three defects kept the macOS channel-open notification silent, each
-independently fatal: direction 2 instead of 1, the channel read from the
-notification argument at index one instead of two, and a selector named
-like a class-side constructor.
-
-Also stop treating CFRunLoopRunInMode's "no sources" return as fatal:
-IOBluetooth registers its source lazily, so an inbound pump quit and
-closed the channel the peer had just opened.
+Writes an LF-only helper that installs the zigbuild artifact into the
+signed app bundle, re-signs with the stable requirement docs/15 requires,
+and restarts the GUI LaunchAgent.

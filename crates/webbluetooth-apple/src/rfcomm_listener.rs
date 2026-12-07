@@ -310,12 +310,27 @@ pub fn listen(
             }
 
             // Register BEFORE publishing. aio-rfcomm does it in this order: the
-            // notification is armed first, then the service published on the
-            // channel that `publishedServiceRecordWithDictionary` returns.
+            // notification is armed first, then the service published.
             //
-            // Channel choice: the wildcard form asks for a specific id, and the
-            // published record reports the id the system assigned, so register
-            // with the channel the caller asked for and let publish confirm it.
+            // The channel number matters in both places and they must agree.
+            // A record without one (as `sdp::publish_spp` writes it) lets the
+            // system pick, and on macOS 27.2.1 it picks **1** — so registering
+            // on the caller's guess (25) armed a notification for a channel no
+            // record names, and the peer's dial to channel 1 was never
+            // announced. The record is published first here for that reason,
+            // then the notification is armed on the id it actually reports.
+            let published = match crate::sdp::publish_spp() {
+                Ok(p) => p,
+                Err(e) => {
+                    let _ = ready_tx.send(Err(format!("publish SPP failed: {e}")));
+                    return;
+                }
+            };
+            let published_channel = published.channel();
+            // The record is held for the listener's lifetime: dropping it
+            // withdraws the service, and this thread never returns.
+            std::mem::forget(published);
+
             let notification = unsafe {
                 let cls = require_class(c"IOBluetoothRFCOMMChannel");
                 if cls.is_null() {
@@ -326,27 +341,17 @@ pub fn listen(
                     cls,
                     registerForChannelOpenNotifications: object.as_ptr(),
                     selector: selector,
-                    withChannelID: u16::from(channel),
+                    withChannelID: u16::from(published_channel),
                     direction: DIRECTION_INCOMING
                 ];
                 match Retained::retain(n) {
                     Some(n) => n,
                     None => {
                         let _ = ready_tx.send(Err(format!(
-                            "could not register for inbound RFCOMM channels on {channel}"
+                            "could not register for inbound RFCOMM channels on {published_channel}"
                         )));
                         return;
                     }
-                }
-            };
-
-            // Publish on this thread too, so the record, the notification and the
-            // parking run loop all belong to one thread.
-            let published_channel = match crate::sdp::publish_spp() {
-                Ok(p) => p.channel(),
-                Err(e) => {
-                    let _ = ready_tx.send(Err(format!("publish SPP failed: {e}")));
-                    return;
                 }
             };
 
