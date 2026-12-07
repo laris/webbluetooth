@@ -173,29 +173,21 @@ fn parse_records(payload: &[u8]) -> Result<Vec<SdpServiceRecord>, String> {
     let mut payload = inner;
     let mut records = Vec::new();
     while !payload.is_empty() {
-        let body = sequence_body(payload).ok_or("invalid SDP record sequence")?;
-        let consumed = payload.len() - body.len();
+        let (body, consumed) = sequence_body_with_len(payload)
+            .ok_or("invalid SDP record sequence")?;
         records.push(SdpServiceRecord::parse_attribute_list(body).map_err(|e| e.to_string())?);
         payload = &payload[consumed..];
     }
     Ok(records)
 }
 
-/// If `bytes` starts with a DataElementSequence (`0x35`), return the sequence's
-/// contents. `None` when it does not start with one.
-///
-/// The size descriptor lives in the **header byte's low three bits**, not in the
-/// byte after it. `0x35` is type 6 (sequence) with descriptor 5, which means
-/// "the next byte is the length" — so `35 39` is a sequence of 57 bytes. Reading
-/// `0x39` as if it were a descriptor was the error.
-fn sequence_body(bytes: &[u8]) -> Option<&[u8]> {
+/// [`sequence_body`] plus how many bytes the whole element occupied.
+fn sequence_body_with_len(bytes: &[u8]) -> Option<(&[u8], usize)> {
     let header = *bytes.first()?;
     if header != 0x35 {
         return None;
     }
     let (length, header_len) = match header & 7 {
-        // Descriptor 5: the next byte is the length. This is the form SDP
-        // actually uses for sequences (`35 <len>`), including this payload.
         5 => (*bytes.get(1)? as usize, 2usize),
         6 => (u16::from_be_bytes([*bytes.get(1)?, *bytes.get(2)?]) as usize, 3),
         7 => (
@@ -207,10 +199,21 @@ fn sequence_body(bytes: &[u8]) -> Option<&[u8]> {
             ]) as usize,
             5,
         ),
-        // 0..=4 describe fixed element sizes, not sequence lengths.
         _ => return None,
     };
-    bytes.get(header_len..header_len + length)
+    let end = header_len.checked_add(length)?;
+    Some((bytes.get(header_len..end)?, end))
+}
+
+/// If `bytes` starts with a DataElementSequence (`0x35`), return the sequence's
+/// contents. `None` when it does not start with one.
+///
+/// The size descriptor lives in the **header byte's low three bits**, not in the
+/// byte after it. `0x35` is type 6 (sequence) with descriptor 5, which means
+/// "the next byte is the length" — so `35 39` is a sequence of 57 bytes. Reading
+/// `0x39` as if it were a descriptor was the error.
+fn sequence_body(bytes: &[u8]) -> Option<&[u8]> {
+    sequence_body_with_len(bytes).map(|(body, _)| body)
 }
 
 #[cfg(test)]
