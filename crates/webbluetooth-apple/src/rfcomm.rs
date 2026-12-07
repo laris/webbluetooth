@@ -614,6 +614,14 @@ pub async fn open_discovered(target: Target, channel: u8) -> webbluetooth_core::
 
 /// Ask the peer for the RFCOMM channel its SPP service uses, returning the
 /// address to dial alongside it.
+/// Ask the peer for the RFCOMM channel its SPP service uses, returning the
+/// address to dial alongside it.
+///
+/// The service class searched for is the private P2P RFCOMM id first, then stock
+/// SPP (0x1101). Both peers that publish through this crate use the private
+/// class — Windows' `RfcommServiceProvider` advertises it — so a stock-only
+/// lookup reports "no SPP record" against them (measured). SPP stays as the
+/// fallback for peers that publish it.
 async fn sdp_channel(target: Target) -> webbluetooth_core::Result<(String, u8)> {
     use webbluetooth_core::Error;
 
@@ -663,35 +671,57 @@ unsafe fn sdp_channel_blocking(target: &Target) -> Result<u8, String> {
 
     let deadline = Instant::now() + SDP_TIMEOUT;
     loop {
-        if let Some(ch) = unsafe { spp_channel_from_records(&device) } {
+        if let Some(ch) = unsafe { channel_from_records(&device) } {
             return Ok(ch);
         }
         if Instant::now() >= deadline {
-            return Err("SDP query produced no SPP record".into());
+            return Err("SDP query produced no RFCOMM service record".into());
         }
         unsafe { CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.05, true) };
     }
 }
 
-/// Find the SPP service record on `device` and read its RFCOMM channel.
-unsafe fn spp_channel_from_records(device: &Retained) -> Option<u8> {
+/// The 128-bit P2P RFCOMM service class, as its 16 bytes in the order
+/// `IOBluetoothSDPUUID` takes them.
+const P2P_RFCOMM_UUID_BYTES: [u8; 16] = [
+    0xb7, 0xa3, 0xf9, 0xc5, 0x4e, 0x2d, 0x5a, 0x86, 0x9c, 0x7b, 0x1d, 0x0e, 0x6f, 0x5a, 0x4b, 0x3d,
+];
+
+/// Find a dialable RFCOMM service on `device` and read its channel.
+///
+/// The private P2P class is tried first: that is what this crate's own peers
+/// publish, including Windows' `RfcommServiceProvider`. Stock SPP (`0x1101`) is
+/// the fallback. Searching only SPP reported "no SPP record" against a Windows
+/// peer that was in fact advertising our class.
+unsafe fn channel_from_records(device: &Retained) -> Option<u8> {
     unsafe {
         let uuid_cls = require_class(c"IOBluetoothSDPUUID");
         if uuid_cls.is_null() {
             return None;
         }
-        // +uuid16: — SPP is 0x1101.
-        let spp: Id = crate::msg_send_t![Id; uuid_cls, uuid16: 0x1101u16];
-        if spp.is_null() {
-            return None;
+        let candidates = [
+            crate::msg_send![
+                uuid_cls,
+                uuidWithBytes: P2P_RFCOMM_UUID_BYTES.as_ptr() as *const core::ffi::c_void,
+                length: 16u32
+            ],
+            crate::msg_send_t![Id; uuid_cls, uuid16: 0x1101u16],
+        ];
+        for uuid in candidates {
+            if uuid.is_null() {
+                continue;
+            }
+            let record: Id = crate::msg_send![device.as_ptr(), getServiceRecordForUUID: uuid];
+            if record.is_null() {
+                continue;
+            }
+            let mut channel: u8 = 0;
+            let rc = crate::msg_send_t![i32; record, getRFCOMMChannelID: &mut channel as *mut u8];
+            if rc == IO_RETURN_SUCCESS && channel != 0 {
+                return Some(channel);
+            }
         }
-        let record: Id = crate::msg_send![device.as_ptr(), getServiceRecordForUUID: spp];
-        if record.is_null() {
-            return None;
-        }
-        let mut channel: u8 = 0;
-        let rc: i32 = crate::msg_send_t![i32; record, getRFCOMMChannelID: &mut channel as *mut u8];
-        (rc == 0 && channel != 0).then_some(channel)
+        None
     }
 }
 
