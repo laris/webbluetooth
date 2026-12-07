@@ -110,6 +110,7 @@ pub fn publish(service_uuid: &str, name: &str) -> webbluetooth_core::Result<Publ
         }
         let dict: Id = crate::msg_send![dict_cls, dictionary];
         crate::msg_send_void![dict, init];
+        tracing::info!("sdp: dict allocated");
 
         // One attribute: its object value wrapped into the "DataElementValue"
         // dictionary the encoder reads.
@@ -120,7 +121,9 @@ pub fn publish(service_uuid: &str, name: &str) -> webbluetooth_core::Result<Publ
             d
         };
         let uuid_bytes = |uuid: Id| -> Retained {
+            tracing::info!(uuid = uuid as usize, "sdp: requesting dataElementValue");
             let v: Id = crate::msg_send![uuid, dataElementValue];
+            tracing::info!(data_null = v.is_null(), "sdp: dataElementValue returned");
             Retained::retain(v).expect("IOBluetoothSDPUUID.dataElementValue returns data")
         };
         let data_array = |values: &[Retained]| -> Id {
