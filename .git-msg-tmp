@@ -1,6 +1,13 @@
-Let the caller choose the RFCOMM channel
+Arm the channel-open notification before publishing
 
-macOS frees a channel only when Bluetooth cycles, and a channel it has
-already served on can yield no callback at all. Make the channel an
-argument, defaulting to the caller's request and overridable with
-P2P_RFCOMM_CHANNEL, so a fresh channel can be tried without a rebuild.
+Publishing first leaves a window in which the channel is open with
+nothing registered to accept it. The daemon accepts the connection, finds
+no handler, and fails:
+
+  RFCOMM Channel connected: rfcommChannelID: 0x7, link handle: 0xe
+  rfcommDisconnected for link: 0xe
+  OI_RFCOMM_Accept - linkhandle 0 not found (status=912)
+
+aio-rfcomm and pybluez both register first, then advertise; pybluez goes
+further and learns a free channel from a throwaway record before
+registering. Match that order.

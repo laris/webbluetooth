@@ -309,18 +309,55 @@ pub fn listen(
                 return;
             }
 
-            // The channel is picked by the caller and named in the record, so the
-            // notification and the record cannot disagree. macOS frees a channel
-            // only when Bluetooth cycles, so a caller that has served on one asks
-            // for another; `P2P_RFCOMM_CHANNEL` overrides for testing.
-            let channel = std::env::var("P2P_RFCOMM_CHANNEL")
+            // Order matters, and it is the opposite of what this code used to do:
+            // the notification is armed on a channel number **before** the record
+            // that names it is published (pybluez's `bind` does the same — it
+            // learns an available number by advertising a throwaway record, then
+            // registers, then advertises for real). Publishing first leaves the
+            // channel open for a moment with nothing registered to accept it, and
+            // the daemon then fails the accept:
+            //
+            //   RFCOMM Channel connected: rfcommChannelID: 0x7, link handle: 0xe
+            //   rfcommDisconnected for link: 0xe
+            //   OI_RFCOMM_Accept - linkhandle 0 not found (status=912)
+            //
+            // `P2P_RFCOMM_CHANNEL` overrides the channel for testing.
+            let requested = std::env::var("P2P_RFCOMM_CHANNEL")
                 .ok()
                 .and_then(|s| s.parse::<u8>().ok())
                 .unwrap_or(channel);
+
+            // 1. Arm the notification first.
+            let notification = unsafe {
+                let cls = require_class(c"IOBluetoothRFCOMMChannel");
+                if cls.is_null() {
+                    let _ = ready_tx.send(Err("IOBluetoothRFCOMMChannel is unavailable".into()));
+                    return;
+                }
+                let n: Id = crate::msg_send![
+                    cls,
+                    registerForChannelOpenNotifications: object.as_ptr(),
+                    selector: selector,
+                    withChannelID: u16::from(requested),
+                    direction: DIRECTION_INCOMING
+                ];
+                match Retained::retain(n) {
+                    Some(n) => n,
+                    None => {
+                        let _ = ready_tx.send(Err(format!(
+                            "could not register for inbound RFCOMM channels on {requested}"
+                        )));
+                        return;
+                    }
+                }
+            };
+            tracing::info!(channel = requested, "RFCOMM open-notification armed");
+
+            // 2. Then publish the record that names it.
             let published = match crate::sdp::publish(
                 crate::sdp::P2P_RFCOMM_SERVICE_UUID,
                 "P2PBT-DATA",
-                channel,
+                requested,
             ) {
                 Ok(p) => p,
                 Err(e) => {
@@ -333,30 +370,13 @@ pub fn listen(
             // withdraws the service, and this thread never returns.
             std::mem::forget(published);
 
-            let notification = unsafe {
-                let cls = require_class(c"IOBluetoothRFCOMMChannel");
-                if cls.is_null() {
-                    let _ = ready_tx.send(Err("IOBluetoothRFCOMMChannel is unavailable".into()));
-                    return;
-                }
-                let n: Id = crate::msg_send![
-                    cls,
-                    registerForChannelOpenNotifications: object.as_ptr(),
-                    selector: selector,
-                    withChannelID: u16::from(published_channel),
-                    direction: DIRECTION_INCOMING
-                ];
-                match Retained::retain(n) {
-                    Some(n) => n,
-                    None => {
-                        let _ = ready_tx.send(Err(format!(
-                            "could not register for inbound RFCOMM channels on {published_channel}"
-                        )));
-                        return;
-                    }
-                }
-            };
-
+            if published_channel != requested {
+                tracing::warn!(
+                    requested,
+                    assigned = published_channel,
+                    "the system assigned a different channel than the one armed"
+                );
+            }
 
             tracing::info!(
                 channel = published_channel,
