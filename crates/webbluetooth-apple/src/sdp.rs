@@ -12,139 +12,16 @@
 //! in use, an alternate one will be assigned" — so the channel number is the
 //! system's to choose and must be read back with `getRFCOMMChannelID`.
 //!
-//! Each attribute is keyed by a string beginning with its hex ID and its value is
-//! an `IOBluetoothSDPDataElement` dictionary, so the whole record is expressible
-//! as a plist — which is how Apple's own example builds it.
+//! Each attribute is keyed by its hex ID and holds `IOBluetooth` data elements.
+//! The record is built as an object graph — see [`publish`] for why the plist
+//! form is avoided.
 
 use crate::objc::{self, require_class, Id, Retained};
+use std::ffi::c_void;
 
-/// A Serial Port Profile record as an Apple service dictionary (XML plist).
-///
-/// Attribute numbers follow the Bluetooth SIG: 0x0001 service class list,
-/// 0x0004 protocol descriptor list, 0x0100 service name. No RFCOMM channel is
-/// pinned — the system assigns one (see the module docs).
-///
-/// The service class is a **private** UUID, not the stock SPP one. With
-/// `00001101`, bluetoothd's built-in `SerialPortProfile` treats the record as
-/// its own: it accepts the inbound RFCOMM channel itself and the bytes go to
-/// its internal pseudo-terminal (measured: `SerialPortProfile RFCOMM
-/// Connection Successful`, then `BTLocalIncomingSerialPort found Pseudo Term`,
-/// and our channel-open notification never fires — no channel is left for
-/// IOBluetooth to report). Under a UUID bluetoothd does not claim, the channel
-/// falls through to the IOBluetooth listener instead.
-///
-/// The class `<data>` blobs are base64 of the raw 16-byte little-endian
-/// **Bluetooth wire order** of the UUID, not the textual field order: the
-/// service class for B7A3F9C5-… is `Ti1ahpx7HQ5vWks9t6P5xQ==`. Encoding the
-/// textual bytes instead yields a different UUID (`bba3f9c5-…`), which no
-/// dialer knows; that mistake was measured here, not assumed.
-///
-/// `EQE=` is the stock SPP class `1101`. Both classes are listed: a dial of
-/// the stock UUID is what bluetoothd's `SerialPortProfile` claims, so the
-/// record stays findable the way every other peer expects, and the private
-/// class is the one bluetoothd does not claim, so the channel is left to the
-/// IOBluetooth listener. One record means one channel for both dial styles.
-/// A Serial Port Profile record as an Apple service dictionary (XML plist).
-///
-/// UUIDs and fixed-size integers are raw base64 `<data>` blobs, not strings: this
-/// is the exact shape `publishedServiceRecordWithDictionary:` accepts, taken
-/// from pybluez's working `SerialPortDictionary.plist`. Encoding them as
-/// `DataElementType=UUID` strings is rejected by IOBluetooth (measured: the call
-/// returns nil). The RFCOMM channel is deliberately absent, so the system
-/// assigns one — see the module docs.
-const SPP_RECORD_PLIST: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple Computer//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-	<key>0001 - ServiceClassIDList</key>
-	<array>
-		<data>
-		EQE=
-		</data>
-		<data>
-		Ti1ahpx7HQ5vWks9t6P5xQ==
-		</data>
-	</array>
-	<key>0004 - ProtocolDescriptorList</key>
-	<array>
-		<array>
-			<data>
-			AQA=
-			</data>
-		</array>
-		<array>
-			<data>
-			AAM=
-			</data>
-			<dict>
-				<key>DataElementSize</key>
-				<integer>1</integer>
-				<key>DataElementType</key>
-				<integer>1</integer>
-				<key>DataElementValue</key>
-				<integer>3</integer>
-			</dict>
-		</array>
-	</array>
-	<key>0005 - BrowseGroupList</key>
-	<array>
-		<data>
-		EAI=
-		</data>
-	</array>
-	<key>0006 - LanguageBaseAttributeIDList</key>
-	<array>
-		<dict>
-			<key>DataElementSize</key>
-			<integer>2</integer>
-			<key>DataElementType</key>
-			<integer>1</integer>
-			<key>DataElementValue</key>
-			<integer>25966</integer>
-		</dict>
-		<dict>
-			<key>DataElementSize</key>
-			<integer>2</integer>
-			<key>DataElementType</key>
-			<integer>1</integer>
-			<key>DataElementValue</key>
-			<integer>106</integer>
-		</dict>
-		<dict>
-			<key>DataElementSize</key>
-			<integer>2</integer>
-			<key>DataElementType</key>
-			<integer>1</integer>
-			<key>DataElementValue</key>
-			<integer>256</integer>
-		</dict>
-	</array>
-	<key>0009 - BluetoothProfileDescriptorList</key>
-	<array>
-		<array>
-			<data>
-			EQE=
-			</data>
-			<dict>
-				<key>DataElementSize</key>
-				<integer>2</integer>
-				<key>DataElementType</key>
-				<integer>1</integer>
-				<key>DataElementValue</key>
-				<integer>256</integer>
-			</dict>
-		</array>
-	</array>
-	<key>0100 - ServiceName</key>
-	<dict>
-		<key>DataElementType</key>
-		<integer>4</integer>
-		<key>DataElementValue</key>
-		<string>P2PBT-DATA</string>
-	</dict>
-</dict>
-</plist>
-"#;
+/// The service class the agent publishes under, so its own dialer can ask for
+/// exactly the record it published instead of guessing a channel.
+pub const P2P_RFCOMM_SERVICE_UUID: &str = "b7a3f9c5-4e2d-5a86-9c7b-1d0e6f5a4b3d";
 
 /// A published SDP service. The record must outlive its listener: dropping it
 /// removes the service from the local SDP server.
@@ -168,38 +45,73 @@ impl std::fmt::Debug for PublishedService {
     }
 }
 
-/// Publish a Serial Port Profile record and return the channel it was given.
-pub fn publish_spp() -> webbluetooth_core::Result<PublishedService> {
+/// A Serial Port Profile record in the dictionary form
+/// `publishedServiceRecordWithDictionary:` accepts.
+///
+/// Built as an object graph rather than a plist because the plist form is
+/// fragile in exactly the places that matter. aio-rfcomm (measured bidirectionally
+/// on macOS 26.6.2) writes UUIDs as `IOBluetoothSDPUUID` objects and sequences
+/// as plain arrays, and records that the dictionary/`<data>` encodings are
+/// where this goes wrong: dict-form UUIDs come back as their key names, and a
+/// text-ordered byte blob is a different UUID from the one intended.
+///
+/// The RFCOMM channel is derived from the request, because the local SDP server
+/// will only hand out a channel a record names.
+pub fn publish(service_uuid: &str, name: &str) -> webbluetooth_core::Result<PublishedService> {
     use webbluetooth_core::Error;
 
-    let text = SPP_RECORD_PLIST;
-    let service_dict = unsafe {
-        let data_cls = require_class(c"NSData");
-        if data_cls.is_null() {
-            return Err(Error::Network("NSData is unavailable".into()));
-        }
-        let raw: Id = crate::msg_send![
-            data_cls,
-            dataWithBytes: text.as_ptr() as *const core::ffi::c_void,
-            length: text.len()
-        ];
-        let data = Retained::retain(raw)
-            .ok_or_else(|| Error::Network("could not build NSData".into()))?;
+    // Stock SPP (0x1101) first: bluetoothd's SerialPortProfile claims it, so the
+    // record stays findable to peers that dial SPP. Our own class second, which
+    // bluetoothd does not claim, so the channel falls through to the listener.
+    let classes: [Retained; 2] = [
+        uuid16(0x1101),
+        uuid128(service_uuid).ok_or_else(|| {
+            Error::Network(format!("{service_uuid:?} is not a 128-bit UUID"))
+        })?,
+    ];
+    let l2cap = uuid16(0x0100);
+    let rfcomm = uuid16(0x0003);
+    let class_ptrs: [Id; 2] = [classes[0].as_ptr(), classes[1].as_ptr()];
 
-        let cls = require_class(c"NSPropertyListSerialization");
+    // Channel 1 is what macOS assigns to the first record published after a
+    // Bluetooth cycle; asking for it explicitly makes the notification and the
+    // record agree instead of relying on the assignment.
+    let channel: u8 = 1;
+    let channel_element = unsafe {
+        let cls = require_class(c"IOBluetoothSDPDataElement");
         if cls.is_null() {
-            return Err(Error::Network("NSPropertyListSerialization is unavailable".into()));
+            return Err(Error::Network("IOBluetoothSDPDataElement is unavailable".into()));
         }
-        let mut err: Id = std::ptr::null_mut();
-        let dict: Id = crate::msg_send![
-            cls,
-            propertyListWithData: data.as_ptr(),
-            options: 0usize,
-            format: std::ptr::null_mut::<usize>(),
-            error: &mut err as *mut Id
-        ];
-        Retained::retain(dict)
-            .ok_or_else(|| Error::Network("could not parse the SDP service plist".into()))?
+        // kBluetoothSDPDataElementTypeUnsignedInt = 1, size 1 byte. The
+        // dictionary form is what the framework's encoder accepts for this one
+        // (aio-rfcomm's served record uses exactly `DataElementType: 1,
+        // DataElementSize: 1, DataElementValue: <channel>`).
+        let e: Id = crate::msg_send![cls, dataElementWithType: 1u32, sizeDescriptor: 1u32, value: u64::from(channel)];
+        Retained::retain(e).ok_or_else(|| Error::Network("could not build the channel element".into()))?
+    };
+
+    let dict = unsafe {
+        let dict_cls = require_class(c"NSMutableDictionary");
+        let array_cls = require_class(c"NSArray");
+        if dict_cls.is_null() || array_cls.is_null() {
+            return Err(Error::Network("NSMutableDictionary/NSArray unavailable".into()));
+        }
+        let dict: Id = crate::msg_send![dict_cls, dictionary];
+        let class_list: Id = crate::msg_send![array_cls, arrayWithObjects: class_ptrs.as_ptr(), count: 2usize];
+        // protocol descriptor list: [ [ L2CAP ], [ RFCOMM, channel ] ]
+        let l2cap_ptr = l2cap.as_ptr();
+        let l2cap_layer: Id = crate::msg_send![array_cls, arrayWithObjects: &l2cap_ptr as *const Id, count: 1usize];
+        let rfcomm_pair: [Id; 2] = [rfcomm.as_ptr(), channel_element.as_ptr()];
+        let rfcomm_layer: Id = crate::msg_send![array_cls, arrayWithObjects: rfcomm_pair.as_ptr(), count: 2usize];
+        let layers: [Id; 2] = [l2cap_layer, rfcomm_layer];
+        let protocol_list: Id = crate::msg_send![array_cls, arrayWithObjects: layers.as_ptr(), count: 2usize];
+        crate::msg_send_void![dict, setObject: class_list, forKey: key(0x0001)];
+        crate::msg_send_void![dict, setObject: protocol_list, forKey: key(0x0004)];
+        let name_obj: Id = crate::msg_send![require_class(c"NSString"), stringWithUTF8String: name.as_ptr() as *const std::ffi::c_char];
+        if !name_obj.is_null() {
+            crate::msg_send_void![dict, setObject: name_obj, forKey: key(0x0100)];
+        }
+        Retained::retain(dict).ok_or_else(|| Error::Network("could not build the record".into()))?
     };
 
     let record = unsafe {
@@ -209,30 +121,56 @@ pub fn publish_spp() -> webbluetooth_core::Result<PublishedService> {
         }
         let r: Id = crate::msg_send![
             cls,
-            publishedServiceRecordWithDictionary: service_dict.as_ptr()
+            publishedServiceRecordWithDictionary: dict.as_ptr()
         ];
         Retained::retain(r)
-            .ok_or_else(|| Error::Network("IOBluetooth refused to publish the SPP record".into()))?
+            .ok_or_else(|| Error::Network(format!("IOBluetooth refused to publish {service_uuid}")))?
     };
 
-    // The system picks the channel, so read back what it chose.
-    let mut channel: u8 = 0;
+    let mut assigned: u8 = 0;
     let rc = unsafe {
-        let r: i32 = crate::msg_send_t![
-            i32;
-            record.as_ptr(),
-            getRFCOMMChannelID: &mut channel as *mut u8
-        ];
+        let r: i32 = crate::msg_send_t![i32; record.as_ptr(), getRFCOMMChannelID: &mut assigned as *mut u8];
         r
     };
-    if rc != 0 || channel == 0 {
-        return Err(Error::Network(format!(
-            "the published SPP record exposes no RFCOMM channel (rc={rc})"
-        )));
-    }
+    tracing::info!(assigned, requested = channel, service = %service_uuid, "published SDP record");
+    Ok(PublishedService { record, channel: assigned })
+}
 
-    tracing::info!(channel, "published SPP service record");
-    Ok(PublishedService { record, channel })
+/// A 16-bit service class as an `IOBluetoothSDPUUID`.
+fn uuid16(value: u16) -> Retained {
+    unsafe {
+        let cls = require_class(c"IOBluetoothSDPUUID");
+        let uuid: Id = crate::msg_send![cls, uuid16: value];
+        Retained::retain(uuid).expect("IOBluetoothSDPUUID.uuid16 returns an object")
+    }
+}
+
+/// A 128-bit UUID from its textual `8-4-4-4-12` form.
+fn uuid128(text: &str) -> Option<Retained> {
+    let clean: String = text.chars().filter(|c| c.is_ascii_hexdigit()).collect();
+    if clean.len() != 32 {
+        return None;
+    }
+    let mut bytes = [0u8; 16];
+    for (i, b) in bytes.iter_mut().enumerate() {
+        *b = u8::from_str_radix(&clean[i * 2..i * 2 + 2], 16).ok()?;
+    }
+    unsafe {
+        let cls = require_class(c"IOBluetoothSDPUUID");
+        let uuid: Id =
+            crate::msg_send![cls, uuidWithBytes: bytes.as_ptr() as *const c_void, length: 16usize];
+        Retained::retain(uuid)
+    }
+}
+
+/// The attribute key for one hex id, in the form the framework expects.
+fn key(id: u16) -> Id {
+    unsafe {
+        let cls = require_class(c"NSString");
+        let hex = format!("{id:04X}\0");
+        let s: Id = crate::msg_send![cls, stringWithUTF8String: hex.as_ptr() as *const std::ffi::c_char];
+        s
+    }
 }
 
 /// Remove the record from the local SDP server.

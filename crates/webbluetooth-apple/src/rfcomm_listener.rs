@@ -312,14 +312,14 @@ pub fn listen(
             // Register BEFORE publishing. aio-rfcomm does it in this order: the
             // notification is armed first, then the service published.
             //
-            // The channel number matters in both places and they must agree.
-            // A record without one (as `sdp::publish_spp` writes it) lets the
-            // system pick, and on macOS 27.2.1 it picks **1** — so registering
-            // on the caller's guess (25) armed a notification for a channel no
-            // record names, and the peer's dial to channel 1 was never
-            // announced. The record is published first here for that reason,
-            // then the notification is armed on the id it actually reports.
-            let published = match crate::sdp::publish_spp() {
+            // The channel number matters in both places and they must agree. The
+            // record now names channel 1 (see `sdp::publish`); arming the
+            // notification on the caller's guess (25) armed it for a channel no
+            // record named, and the peer's dial to channel 1 was never announced.
+            let published = match crate::sdp::publish(
+                crate::sdp::P2P_RFCOMM_SERVICE_UUID,
+                "P2PBT-DATA",
+            ) {
                 Ok(p) => p,
                 Err(e) => {
                     let _ = ready_tx.send(Err(format!("publish SPP failed: {e}")));

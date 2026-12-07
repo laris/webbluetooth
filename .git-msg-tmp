@@ -1,6 +1,7 @@
-Encode the service class UUID in wire order
+Build the SDP record as an object graph
 
-The record's <data> blobs hold the UUID's 16 bytes in Bluetooth wire order
-(little-endian per field), not the textual field order. The private class
-was encoded from its text, which published bba3f9c5-... instead of
-b7a3f9c5-..., so no dialer asking for our id ever matched the record.
+The plist dictionary form loses the service class: the published record
+carried only the stock SPP class, and the private class came out with
+the wrong bytes. Build the record the way aio-rfcomm does instead, from
+IOBluetoothSDPUUID objects, and name the RFCOMM channel explicitly so the
+record and the channel-open notification agree on one number.
