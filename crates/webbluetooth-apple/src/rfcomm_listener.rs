@@ -183,15 +183,15 @@ pub fn listen(
     }
 
     // Registration AND delivery must happen on a thread whose NSRunLoop is
-    // running. Measured on macOS 27.2.1: registering from a tokio worker
-    // delivered nothing, even with the channel filter removed. Two independent
-    // reports describe the same failure:
-    //   SO #44013128 — "the selector is not called … until I stop the client
-    //   program and start it again, in which case it fires immediately"
-    //   SO #60205505 — "from the command line an NSRunLoop needs to be called
-    //   repeatedly in a thread"
-    // So this thread owns everything — publish, register, park — and never
-    // returns.
+    // running, and the notification must name the EXACT channel the SDP record
+    // was assigned. Both come from Apple's "Providing a New Service" guide:
+    // publish, call getRFCOMMChannelID, register with that saved id. pybluez's
+    // macOS backend does the same (`registerForChannelOpenNotifications:..._
+    // withChannelID_direction_(self, selector, port, Incoming)`).
+    //
+    // Measured failure modes on macOS 27.2.1 before this change: registering
+    // from a tokio worker delivered nothing, and passing withChannelID: 0
+    // delivered nothing either.
     let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<(), String>>();
 
     std::thread::Builder::new()
@@ -220,10 +220,10 @@ pub fn listen(
                 m.insert(object.as_ptr() as usize, sink);
             }
 
-            // Publish on this thread too, so the record and the notification are
-            // owned by the same run loop.
-            let published = match crate::sdp::publish_spp() {
-                Ok(p) => p,
+            // Publish on this thread too, so the record, the notification and
+            // the parking run loop all belong to one thread.
+            let published_channel = match crate::sdp::publish_spp() {
+                Ok(p) => p.channel(),
                 Err(e) => {
                     let _ = ready_tx.send(Err(format!("publish SPP failed: {e}")));
                     return;
@@ -237,21 +237,18 @@ pub fn listen(
                     let _ = ready_tx.send(Err("IOBluetoothRFCOMMChannel is unavailable".into()));
                     return;
                 }
-                // withChannelID: 0 = any channel. The header says 0 may be passed
-                // when the number does not matter; asking for exactly the id the
-                // SDP record chose silently drops a peer that dials something else.
                 let n: Id = crate::msg_send![
                     cls,
                     registerForChannelOpenNotifications: object.as_ptr(),
                     selector: selector,
-                    withChannelID: 0u16,
+                    withChannelID: u16::from(published_channel),
                     direction: DIRECTION_INCOMING
                 ];
                 match Retained::retain(n) {
                     Some(n) => n,
                     None => {
                         let _ = ready_tx.send(Err(format!(
-                            "could not register for inbound RFCOMM channels on {channel}"
+                            "could not register for inbound RFCOMM channels on {published_channel}"
                         )));
                         return;
                     }
@@ -259,31 +256,23 @@ pub fn listen(
             };
 
             tracing::info!(
-                channel,
+                channel = published_channel,
                 notification_ptr = notification.as_ptr() as usize,
-                "RFCOMM open-notification registered on a running NSRunLoop"
+                "RFCOMM open-notification registered (exact channel, running NSRunLoop)"
             );
             let _ = ready_tx.send(Ok(()));
 
-            // Keep the registration alive and the loop turning. `runUntilDate:`
-            // returns after the interval, then the loop runs again.
+            // Park in the run loop for the process lifetime: this is what
+            // dispatches the callback.
             let run_loop_cls = unsafe { require_class(c"NSRunLoop") };
             let date_cls = unsafe { require_class(c"NSDate") };
             loop {
                 unsafe {
-                    let run_loop: Id =
-                        crate::msg_send![run_loop_cls, currentRunLoop];
+                    let run_loop: Id = crate::msg_send![run_loop_cls, currentRunLoop];
                     let until: Id =
                         crate::msg_send![date_cls, dateWithTimeIntervalSinceNow: 0.5f64];
                     crate::msg_send_void![run_loop, runUntilDate: until];
                 }
-            }
-            // Unreachable; `published` and `notification` stay owned here so the
-            // registration cannot be dropped while the loop is parked.
-            #[allow(unreachable_code)]
-            {
-                let _ = &published;
-                let _ = &notification;
             }
         })
         .map_err(|e| Error::Network(format!("could not start the listener thread: {e}")))?;
@@ -291,7 +280,6 @@ pub fn listen(
     match ready_rx.recv() {
         Ok(Ok(())) => {
             tracing::info!(channel, "listening for inbound RFCOMM channels");
-            // The thread owns everything from here; this handle is only a marker.
             Ok(Listener { channel })
         }
         Ok(Err(msg)) => Err(Error::Network(msg)),
