@@ -1,0 +1,9 @@
+Read UUID bytes through NSData instead of -data
+
+IOBluetoothSDPUUID does not declare -data. Sending it raised an
+unrecognised-message exception, and a raised Objective-C exception aborts
+the process, which is what the inbound listener kept dying of.
+
+The class is an NSData subclass, so bytes/length give the same values.
+Also pass the 32-bit `unsigned` length that uuidWithBytes:length: takes
+rather than a usize.

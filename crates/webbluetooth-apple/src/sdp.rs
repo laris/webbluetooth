@@ -71,16 +71,17 @@ pub fn publish(service_uuid: &str, name: &str) -> webbluetooth_core::Result<Publ
     let l2cap = unsafe { uuid16(0x0100) };
     let rfcomm = unsafe { uuid16(0x0003) };
 
+    // `IOBluetoothSDPUUID` *is* an `NSData` subclass, so its bytes are read
+    // through the inherited `bytes`/`length`. It does **not** declare `-data`:
+    // sending that selector raised an unrecognised-message exception, which
+    // aborts the process (measured).
     let b64 = |uuid: &Retained| unsafe {
-        let data: Id = crate::msg_send![uuid.as_ptr(), data];
-        let data = Retained::retain(data)
-            .ok_or_else(|| Error::Network("a UUID object exposed no bytes".into()))?;
-        let bytes: *const u8 = crate::msg_send_t![*const u8; data.as_ptr(), bytes];
-        let len: usize = crate::msg_send_t![usize; data.as_ptr(), length];
-        if bytes.is_null() {
+        let bytes: *const u8 = crate::msg_send_t![*const u8; uuid.as_ptr(), bytes];
+        let len: usize = crate::msg_send_t![usize; uuid.as_ptr(), length];
+        if bytes.is_null() || len == 0 {
             return Err(Error::Network("a UUID object exposed no bytes".into()));
         }
-        Ok(plist_base64(unsafe { core::slice::from_raw_parts(bytes, len) }))
+        Ok(plist_base64(core::slice::from_raw_parts(bytes, len)))
     };
 
     let (spp_b64, p2p_b64) = (b64(&spp)?, b64(&p2p)?);
@@ -156,6 +157,8 @@ pub fn publish(service_uuid: &str, name: &str) -> webbluetooth_core::Result<Publ
         let data: Id = crate::msg_send![
             require_class(c"NSData"),
             dataWithBytes: text.as_ptr() as *const c_void,
+            // `-initWithBytes:length:` takes an NSUInteger, so `usize` is right
+            // here; only the IOBluetooth `unsigned` parameters are 32-bit.
             length: text.len()
         ];
         let data = Retained::retain(data)
@@ -238,7 +241,10 @@ unsafe fn uuid128(text: &str) -> webbluetooth_core::Result<Retained> {
     let uuid: Id = crate::msg_send![
         require_class(c"IOBluetoothSDPUUID"),
         uuidWithBytes: bytes.as_ptr() as *const c_void,
-        length: 16usize
+        // The header declares `length:(unsigned)` — 32-bit. Passing `usize`
+        // (64-bit) makes the callee read the argument at the wrong width, and
+        // that is where the raised exception came from.
+        length: 16u32
     ];
     Retained::retain(uuid)
         .ok_or_else(|| webbluetooth_core::Error::Network(format!("could not build {text}")))
