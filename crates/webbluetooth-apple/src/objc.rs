@@ -59,9 +59,14 @@ pub struct ObjcTryContext {
 
 unsafe extern "C" {
     fn _setjmp(env: *mut c_void) -> i32;
-    fn objc_exception_try_enter(ctx: *mut ObjcTryContext);
-    fn objc_exception_try_exit(ctx: *mut ObjcTryContext);
-    fn objc_exception_extract(ctx: *mut ObjcTryContext) -> Id;
+}
+
+/// `objc_exception_*` are not linkable export stubs on recent macOS (they live
+/// only in the dyld shared cache), so they are resolved by name once and never
+/// called when absent.
+fn objc_exception_fn(name: &CStr) -> Option<*mut c_void> {
+    let p = unsafe { dlsym(RTLD_DEFAULT, name.as_ptr()) };
+    (!p.is_null()).then_some(p)
 }
 
 /// Run `f`, returning the Objective-C exception it raised instead of aborting.
@@ -73,21 +78,37 @@ pub unsafe fn catching<F, T>(f: F) -> Result<T, (String, String)>
 where
     F: FnOnce() -> T,
 {
+    type TryEnter = unsafe extern "C" fn(*mut ObjcTryContext);
+    type TryExit = unsafe extern "C" fn(*mut ObjcTryContext);
+    type Extract = unsafe extern "C" fn(*mut ObjcTryContext) -> Id;
+
+    let (Some(enter), Some(exit), Some(extract)) = (
+        objc_exception_fn(c"objc_exception_try_enter"),
+        objc_exception_fn(c"objc_exception_try_exit"),
+        objc_exception_fn(c"objc_exception_extract"),
+    ) else {
+        // No runtime exception support in this image: call and let it abort.
+        return Ok(f());
+    };
+    let enter: TryEnter = unsafe { core::mem::transmute(enter) };
+    let exit: TryExit = unsafe { core::mem::transmute(exit) };
+    let extract: Extract = unsafe { core::mem::transmute(extract) };
+
     let mut ctx = ObjcTryContext {
         state: [0; 32],
         exception: core::ptr::null_mut(),
     };
     let ctx = &mut ctx as *mut ObjcTryContext;
-    unsafe { objc_exception_try_enter(ctx) };
+    unsafe { enter(ctx) };
     if unsafe { _setjmp(ctx.cast()) } == 0 {
         let value = f();
-        unsafe { objc_exception_try_exit(ctx) };
+        unsafe { exit(ctx) };
         return Ok(value);
     }
     // Caught. Report it, and let the runtime finish the unwind bookkeeping the
     // way a language-level @finally would.
-    let thrown = unsafe { objc_exception_extract(ctx) };
-    unsafe { objc_exception_try_exit(ctx) };
+    let thrown = unsafe { extract(ctx) };
+    unsafe { exit(ctx) };
     let mut name = String::from("<unknown>");
     let mut reason = String::from("<none>");
     if !thrown.is_null() {
