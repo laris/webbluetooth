@@ -309,16 +309,18 @@ pub fn listen(
                 return;
             }
 
-            // Register BEFORE publishing. aio-rfcomm does it in this order: the
-            // notification is armed first, then the service published.
-            //
-            // The channel number matters in both places and they must agree. The
-            // record now names channel 1 (see `sdp::publish`); arming the
-            // notification on the caller's guess (25) armed it for a channel no
-            // record named, and the peer's dial to channel 1 was never announced.
+            // The channel is picked by the caller and named in the record, so the
+            // notification and the record cannot disagree. macOS frees a channel
+            // only when Bluetooth cycles, so a caller that has served on one asks
+            // for another; `P2P_RFCOMM_CHANNEL` overrides for testing.
+            let channel = std::env::var("P2P_RFCOMM_CHANNEL")
+                .ok()
+                .and_then(|s| s.parse::<u8>().ok())
+                .unwrap_or(channel);
             let published = match crate::sdp::publish(
                 crate::sdp::P2P_RFCOMM_SERVICE_UUID,
                 "P2PBT-DATA",
+                channel,
             ) {
                 Ok(p) => p,
                 Err(e) => {

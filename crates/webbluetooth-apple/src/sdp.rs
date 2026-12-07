@@ -59,12 +59,19 @@ impl std::fmt::Debug for PublishedService {
 ///
 /// The channel is written explicitly so the record and the channel-open
 /// notification agree on a number instead of relying on the system's choice.
-pub fn publish(service_uuid: &str, name: &str) -> webbluetooth_core::Result<PublishedService> {
+///
+/// `channel` is asked for explicitly rather than letting the system pick: macOS
+/// keeps a channel it has served on until Bluetooth cycles, and reusing one can
+/// yield no callback at all, so the caller is given the choice.
+pub fn publish(
+    service_uuid: &str,
+    name: &str,
+    channel: u8,
+) -> webbluetooth_core::Result<PublishedService> {
     use webbluetooth_core::Error;
 
-    // Channel 1: what macOS assigns to the first record after a Bluetooth cycle.
-    // Naming it makes the notification and the record agree.
-    const CHANNEL: u8 = 1;
+    // Named so the record and the notification agree.
+    let p2p = unsafe { uuid128(service_uuid)? };
 
     let p2p = unsafe { uuid128(service_uuid)? };
     let l2cap = unsafe { uuid16(0x0100) };
@@ -114,7 +121,7 @@ pub fn publish(service_uuid: &str, name: &str) -> webbluetooth_core::Result<Publ
 			<dict>
 				<key>DataElementSize</key><integer>1</integer>
 				<key>DataElementType</key><integer>1</integer>
-				<key>DataElementValue</key><integer>{CHANNEL}</integer>
+				<key>DataElementValue</key><integer>{channel}</integer>
 			</dict>
 		</array>
 	</array>
@@ -199,7 +206,7 @@ pub fn publish(service_uuid: &str, name: &str) -> webbluetooth_core::Result<Publ
     unsafe {
         let _: i32 = crate::msg_send_t![i32; record.as_ptr(), getRFCOMMChannelID: &mut assigned as *mut u8];
     }
-    tracing::info!(assigned, requested = CHANNEL, service = %service_uuid, "published SDP record");
+    tracing::info!(assigned, requested = channel, service = %service_uuid, "published SDP record");
     Ok(PublishedService { record, channel: assigned })
 }
 
