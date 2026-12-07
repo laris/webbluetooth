@@ -1,0 +1,10 @@
+Accept inbound RFCOMM channels so mac can answer
+
+Three defects kept the macOS channel-open notification silent, each
+independently fatal: direction 2 instead of 1, the channel read from the
+notification argument at index one instead of two, and a selector named
+like a class-side constructor.
+
+Also stop treating CFRunLoopRunInMode's "no sources" return as fatal:
+IOBluetooth registers its source lazily, so an inbound pump quit and
+closed the channel the peer had just opened.

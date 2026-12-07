@@ -446,6 +446,13 @@ unsafe fn run_pump(pump: &Arc<Pump>, source: Source, opened: Opened) {
             while !pump.stop.load(Ordering::Acquire) {
                 // Returns when a source fires, when `wake` stops it, or after
                 // one tick — whichever is first.
+                //
+                // Readiness is judged by the delegate, not by the return value:
+                // on macOS 27.2.1 an inbound channel's run loop keeps returning
+                // "no sources" (1) long after the channel is open, because
+                // IOBluetooth registers its source lazily. Treating that as
+                // "nothing to wait for" broke the loop and closed the channel
+                // the peer had just opened.
                 CFRunLoopRunInMode(kCFRunLoopDefaultMode, TICK_SECONDS, true);
                 if pump.stop.load(Ordering::Acquire) {
                     break;

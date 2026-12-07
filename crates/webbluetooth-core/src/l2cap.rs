@@ -107,6 +107,36 @@ impl ChannelSink for Sink {
     }
 }
 
+/// A sink that forwards to another sink.
+///
+/// For an inbound channel that another sub-system already owns (macOS hands an
+/// accepted RFCOMM channel to a delegate): the delegate's callbacks are far from
+/// the session that consumes the bytes, so they are relayed through one of
+/// these, which the delegate's pump writes to.
+pub fn forwarding_sink<F>(next: F) -> Arc<dyn ChannelSink>
+where
+    F: Fn() -> Option<Arc<dyn ChannelSink>> + Send + Sync + 'static,
+{
+    struct Forward<F>(F);
+    impl<F> ChannelSink for Forward<F>
+    where
+        F: Fn() -> Option<Arc<dyn ChannelSink>> + Send + Sync + 'static,
+    {
+        fn on_bytes(&self, bytes: Vec<u8>) {
+            if let Some(sink) = (self.0)() {
+                sink.on_bytes(bytes);
+            }
+        }
+
+        fn on_closed(&self, reason: Closed) {
+            if let Some(sink) = (self.0)() {
+                sink.on_closed(reason);
+            }
+        }
+    }
+    Arc::new(Forward(next))
+}
+
 /// The bridge from a platform's reader callbacks to an async stream.
 ///
 /// A platform crate calls this, hands the first value to its own `Channel`

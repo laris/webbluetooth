@@ -11,9 +11,25 @@
 //!     direction:(IOBluetoothUserNotificationChannelDirection)direction
 //! ```
 //!
-//! `kIOBluetoothUserNotificationChannelDirectionIncoming` (2) yields the
+//! `kIOBluetoothUserNotificationChannelDirectionIncoming` (1) yields the
 //! channels a peer dialled — the mechanism pybluez uses for a macOS server
-//! socket. The peer must therefore dial a **known** channel number.
+//! socket (its `_macutil.py` defines the constant as 1). The peer must
+//! therefore dial a **known** channel number.
+//!
+//! Three things were measured on macOS 27.2.1 arm64 before this worked, each of
+//! which silently dropped every inbound channel on its own:
+//!
+//! 1. `direction` must be **1**, not 2. Nothing documents the value and the
+//!    enum is the opposite way round from what the name order suggests.
+//! 2. The selector's first argument is the **notification object**. Only the
+//!    second carries the channel. Reading the channel from the first placed the
+//!    notification's address into the sink table, so the callback fired and
+//!    then found no sink.
+//! 3. `-newChannelOpened:channel:` looks like a class-side constructor, and a
+//!    receiver class that does not respond to it is silently skipped.
+//!    aio-rfcomm calls its method `channelOpened:channel:`; rubicon once stored
+//!    only the selector's first letter and IOBluetooth dropped every channel
+//!    without a word.
 //!
 //! The notification must stay registered for the listener's lifetime:
 //! `-unregister` stops delivery.
@@ -22,7 +38,7 @@ use crate::objc::{self, require_class, ClassBuilder, Id, Retained};
 use std::ffi::c_void;
 
 /// `kIOBluetoothUserNotificationChannelDirectionIncoming`.
-const DIRECTION_INCOMING: u16 = 2;
+const DIRECTION_INCOMING: u16 = 1;
 
 static CLASS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
 static SELECTOR: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
@@ -61,7 +77,7 @@ pub fn install() -> bool {
             return unsafe {
                 builder
                     .method(
-                        c"newChannelOpened:channel:",
+                        c"channelOpened:channel:",
                         on_channel_opened as *const c_void,
                         c"v@:@@",
                     )
@@ -78,18 +94,29 @@ pub fn install() -> bool {
         return false;
     }
     let _ = SELECTOR.get_or_init(|| {
-        let s = objc::sel(c"newChannelOpened:channel:") as usize;
+        let s = objc::sel(c"channelOpened:channel:") as usize;
         tracing::info!(sel = s, "RFCOMM listener selector interned");
         s
     });
     true
 }
 
-unsafe extern "C" fn on_channel_opened(this: Id, _cmd: *const c_void, _note: Id, channel: Id) {
+/// Arguments: receiver, selector, the notification, the channel it announced.
+unsafe extern "C" fn on_channel_opened(
+    this: Id,
+    _cmd: *const c_void,
+    note: Id,
+    channel: Id,
+) {
     // Log before any lookup: if this line never appears, the selector is not
     // being dispatched at all (registration or class issue), which is a
     // different bug from a sink-lookup miss below.
-    tracing::info!(obj = this as usize, chan_obj = channel as usize, "RFCOMM channel-open callback fired");
+    tracing::info!(
+        obj = this as usize,
+        note = note as usize,
+        chan_obj = channel as usize,
+        "RFCOMM channel-open callback fired"
+    );
 
     let key = this as usize;
     let sink = sinks().lock().ok().and_then(|m| m.get(&key).cloned());
@@ -264,6 +291,24 @@ pub fn listen(
 
             let selector = *SELECTOR.get().unwrap_or(&0) as *const c_void;
 
+            // A receiver class that does not answer the selector is skipped by
+            // IOBluetooth with no error: this check turns that into a log line.
+            let responds = unsafe {
+                let s: bool = crate::msg_send_t![bool; object.as_ptr(), respondsToSelector: selector];
+                s
+            };
+            tracing::info!(
+                responds,
+                selector = selector as usize,
+                "listener answers the channel-open selector"
+            );
+            if !responds {
+                let _ = ready_tx.send(Err(
+                    "the listener object does not answer channelOpened:channel:".into(),
+                ));
+                return;
+            }
+
             // Register BEFORE publishing. aio-rfcomm does it in this order: the
             // notification is armed first, then the service published on the
             // channel that `publishedServiceRecordWithDictionary` returns.
@@ -313,18 +358,36 @@ pub fn listen(
             );
             let _ = ready_tx.send(Ok(()));
 
+            // A run loop with no input source returns at once instead of waiting,
+            // and IOBluetooth delivers the notification onto this thread's loop.
+            // Without a port of its own, the loop below would spin instead of
+            // parking. `rfcomm::run_pump` holds its loop the same way.
+            //
+            // The port is kept alive for the loop's whole life on purpose: the
+            // thread parks below and never returns, so there is nothing to
+            // release it at.
+            let (run_loop, _port) = unsafe {
+                let run_loop: Id = crate::msg_send![require_class(c"NSRunLoop"), currentRunLoop];
+                let mode = objc::global_nsstring(c"NSDefaultRunLoopMode");
+                let port: Id = crate::msg_send![require_class(c"NSMachPort"), port];
+                if !run_loop.is_null() && !mode.is_null() && !port.is_null() {
+                    crate::msg_send_void![run_loop, addPort: port, forMode: mode];
+                }
+                (run_loop, Retained::retain(port))
+            };
+
             // Park in the run loop for the process lifetime: this is what
             // dispatches the callback.
-            let run_loop_cls = unsafe { require_class(c"NSRunLoop") };
-            let date_cls = unsafe { require_class(c"NSDate") };
             loop {
                 unsafe {
-                    let run_loop: Id = crate::msg_send![run_loop_cls, currentRunLoop];
                     let until: Id =
-                        crate::msg_send![date_cls, dateWithTimeIntervalSinceNow: 0.5f64];
+                        crate::msg_send![require_class(c"NSDate"), dateWithTimeIntervalSinceNow: 0.5f64];
                     crate::msg_send_void![run_loop, runUntilDate: until];
                 }
             }
+            // Unreachable: the loop above owns the thread for its lifetime.
+            #[allow(unreachable_code)]
+            drop(_port);
         })
         .map_err(|e| Error::Network(format!("could not start the listener thread: {e}")))?;
 
