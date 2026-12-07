@@ -659,9 +659,57 @@ async fn sdp_channel(target: Target) -> webbluetooth_core::Result<(String, u8)> 
 
 /// How long to wait for an SDP reply before giving up.
 const SDP_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long to wait for the controller to report a powered radio before
+/// issuing an SDP query.
+const READY_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// `kBluetoothHCIPowerStateON`.
+const POWER_ON: i32 = 1;
+
+/// Wait until IOBluetooth's host controller reports a powered radio.
+///
+/// IOBluetooth issues commands without waiting for the controller, and discards
+/// the ones that arrive too early — reporting `kIOReturnSuccess` regardless
+/// (aio-rfcomm `manager.py::wait_until_ready`, measured on macOS 26.6.2). A
+/// `performSDPQuery` issued in that window returns success and sends nothing,
+/// which is exactly what a macOS → Windows dial looked like: `rc == 0`, no SDP
+/// request on the air, then "no RFCOMM service record".
+///
+/// Returns `false` if the radio never reported ready within `READY_TIMEOUT`; the
+/// caller proceeds anyway, because cached SDP results can still answer.
+unsafe fn wait_until_ready() -> bool {
+    let deadline = Instant::now() + READY_TIMEOUT;
+    loop {
+        let state = unsafe {
+            let hci = require_class(c"IOBluetoothHostController");
+            if hci.is_null() {
+                return false;
+            }
+            let ctrl: Id = crate::msg_send![hci, defaultController];
+            if ctrl.is_null() {
+                return false;
+            }
+            let s: i32 = crate::msg_send_t![i32; ctrl, powerState];
+            s
+        };
+        if state == POWER_ON {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            tracing::debug!(state, "host controller never reported powered before the SDP query");
+            return false;
+        }
+        // Each turn gives IOBluetooth's own run loop work, which is what moves
+        // the controller towards powered.
+        unsafe { CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.05, true) };
+    }
+}
 
 unsafe fn sdp_channel_blocking(target: &Target) -> Result<u8, String> {
     let device = unsafe { find_device(target)? };
+
+    let ready = unsafe { wait_until_ready() };
+    tracing::debug!(ready = ready, "issuing the SDP query");
 
     let rc = unsafe { crate::msg_send_t![i32; device.as_ptr(), performSDPQuery: NIL] };
     if rc != IO_RETURN_SUCCESS {
@@ -670,12 +718,26 @@ unsafe fn sdp_channel_blocking(target: &Target) -> Result<u8, String> {
     }
 
     let deadline = Instant::now() + SDP_TIMEOUT;
+    // Re-issue the query once, halfway through: a single one can be dropped even
+    // after the readiness check, and a device with cached records from an earlier
+    // session answers without the radio doing anything at all.
+    let requery_at = Instant::now() + SDP_TIMEOUT / 2;
+    let mut requeried = false;
     loop {
         if let Some(ch) = unsafe { channel_from_records(&device) } {
             return Ok(ch);
         }
+        if !requeried && !ready && Instant::now() >= requery_at {
+            requeried = true;
+            tracing::debug!("re-issuing the SDP query (the first landed before the radio was ready)");
+            unsafe {
+                let _: i32 = crate::msg_send_t![i32; device.as_ptr(), performSDPQuery: NIL];
+            }
+        }
         if Instant::now() >= deadline {
-            return Err("SDP query produced no RFCOMM service record".into());
+            return Err(format!(
+                "SDP query produced no RFCOMM service record (controller ready: {ready})"
+            ));
         }
         unsafe { CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.05, true) };
     }
