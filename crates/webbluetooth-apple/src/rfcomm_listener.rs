@@ -141,8 +141,11 @@ unsafe extern "C" fn on_channel_opened(
                 .unwrap_or_default()
         }
     };
+    // `-getChannelID`, not `-getID`: IOBluetoothRFCOMMChannel has no `getID`, and
+    // sending an unrecognised selector raises, which aborts the process. That
+    // was the crash on every inbound dial — the callback fired, then died here.
     let id = unsafe {
-        let i: u8 = crate::msg_send_t![u8; channel.as_ptr(), getID];
+        let i: u8 = crate::msg_send_t![u8; channel.as_ptr(), getChannelID];
         i
     };
     let incoming = unsafe {

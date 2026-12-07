@@ -735,7 +735,8 @@ pub fn adopt_inbound(inbound: crate::rfcomm_listener::InboundChannel) -> RfcommC
 /// The channel id of an `IOBluetoothRFCOMMChannel`.
 fn channel_ref_id(channel: &Retained) -> u8 {
     unsafe {
-        let id: u8 = crate::msg_send_t![u8; channel.as_ptr(), getID];
+        // `-getChannelID`, not `-getID` (see `rfcomm_listener`).
+        let id: u8 = crate::msg_send_t![u8; channel.as_ptr(), getChannelID];
         id
     }
 }

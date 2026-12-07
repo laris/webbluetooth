@@ -1,13 +1,9 @@
-Arm the channel-open notification before publishing
+Send getChannelID, not getID, on an inbound channel
 
-Publishing first leaves a window in which the channel is open with
-nothing registered to accept it. The daemon accepts the connection, finds
-no handler, and fails:
+IOBluetoothRFCOMMChannel has no getID. The channel-open callback fired and
+then raised doesNotRecognizeSelector, which aborts the process and drops
+the link — the crash on every inbound dial, and the reason the callback
+never appeared to work.
 
-  RFCOMM Channel connected: rfcommChannelID: 0x7, link handle: 0xe
-  rfcommDisconnected for link: 0xe
-  OI_RFCOMM_Accept - linkhandle 0 not found (status=912)
-
-aio-rfcomm and pybluez both register first, then advertise; pybluez goes
-further and learns a free channel from a throwaway record before
-registering. Match that order.
+Measured against the SDK header: getChannelID, isIncoming, getDevice,
+writeSync:length:, isOpen and closeChannel are the real selectors.
