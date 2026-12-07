@@ -220,17 +220,57 @@ pub fn listen(
                 m.insert(object.as_ptr() as usize, sink);
             }
 
-            // Publish on this thread too, so the record, the notification and
-            // the parking run loop all belong to one thread.
-            let published_channel = match crate::sdp::publish_spp() {
-                Ok(p) => p.channel(),
-                Err(e) => {
-                    let _ = ready_tx.send(Err(format!("publish SPP failed: {e}")));
-                    return;
+            // Wait for Bluetooth to become usable before touching IOBluetooth.
+            //
+            // CoreBluetooth discards every command until its manager reaches the
+            // powered-on state, and IOBluetooth issues ours without waiting: at
+            // process start an open is dropped, logged only as "API MISUSE", and
+            // never reported (aio-rfcomm `manager.py::wait_until_ready`, measured
+            // on macOS 26.6.2). Our publish happened ~200us after the registration
+            // call, well inside that window.
+            //
+            // Waiting for the host controller to report a powered radio is the
+            // public equivalent: IOBluetoothHostController.powerState.
+            let ready = unsafe {
+                let hci = require_class(c"IOBluetoothHostController");
+                let mut ok = false;
+                if !hci.is_null() {
+                    let ctrl: Id = crate::msg_send![hci, defaultController];
+                    if !ctrl.is_null() {
+                        // kBluetoothHCIPowerStateON == 1
+                        let state: i32 = crate::msg_send_t![i32; ctrl, powerState];
+                        ok = state == 1;
+                    }
                 }
+                ok
             };
+            if !ready {
+                // Give the controller a moment to settle, then re-check once.
+                std::thread::sleep(std::time::Duration::from_millis(1500));
+                let retry = unsafe {
+                    let hci = require_class(c"IOBluetoothHostController");
+                    let mut ok = false;
+                    if !hci.is_null() {
+                        let ctrl: Id = crate::msg_send![hci, defaultController];
+                        if !ctrl.is_null() {
+                            let state: i32 = crate::msg_send_t![i32; ctrl, powerState];
+                            ok = state == 1;
+                        }
+                    }
+                    ok
+                };
+                tracing::info!(ready = retry, "bluetooth controller state before registration");
+            }
 
             let selector = *SELECTOR.get().unwrap_or(&0) as *const c_void;
+
+            // Register BEFORE publishing. aio-rfcomm does it in this order: the
+            // notification is armed first, then the service published on the
+            // channel that `publishedServiceRecordWithDictionary` returns.
+            //
+            // Channel choice: the wildcard form asks for a specific id, and the
+            // published record reports the id the system assigned, so register
+            // with the channel the caller asked for and let publish confirm it.
             let notification = unsafe {
                 let cls = require_class(c"IOBluetoothRFCOMMChannel");
                 if cls.is_null() {
@@ -241,19 +281,30 @@ pub fn listen(
                     cls,
                     registerForChannelOpenNotifications: object.as_ptr(),
                     selector: selector,
-                    withChannelID: u16::from(published_channel),
+                    withChannelID: u16::from(channel),
                     direction: DIRECTION_INCOMING
                 ];
                 match Retained::retain(n) {
                     Some(n) => n,
                     None => {
                         let _ = ready_tx.send(Err(format!(
-                            "could not register for inbound RFCOMM channels on {published_channel}"
+                            "could not register for inbound RFCOMM channels on {channel}"
                         )));
                         return;
                     }
                 }
             };
+
+            // Publish on this thread too, so the record, the notification and the
+            // parking run loop all belong to one thread.
+            let published_channel = match crate::sdp::publish_spp() {
+                Ok(p) => p.channel(),
+                Err(e) => {
+                    let _ = ready_tx.send(Err(format!("publish SPP failed: {e}")));
+                    return;
+                }
+            };
+
 
             tracing::info!(
                 channel = published_channel,
