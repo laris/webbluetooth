@@ -162,22 +162,20 @@ fn response_payload(response: &[u8], transaction: u16) -> Result<(&[u8], Vec<u8>
 
 /// Parse the `AttributeList` payload of a ServiceSearchAttributeResponse.
 ///
-/// The payload is the value of attribute `0x0200` (`AttributeList`), i.e. a
-/// **DataElementSequence that wraps the records**, not the records themselves
-/// back-to-back. Treating the wrapper as a record is what produced
-/// "unsupported SDP record length": the first element is the sequence header
-/// (`35 39` → length 57), and its first byte was being read as a length
-/// descriptor.
+/// The payload is the value of attribute `0x0200` (`AttributeList`): a
+/// DataElementSequence **wrapping the records**. Each record inside it is
+/// itself a DataElementSequence of attribute id/value pairs. Parsing the
+/// payload as back-to-back records read the wrapper's header as a record length
+/// and failed — the two levels have to be distinguished, not collapsed.
 fn parse_records(payload: &[u8]) -> Result<Vec<SdpServiceRecord>, String> {
-    let inner = sequence_body(payload).unwrap_or(payload);
+    // One unwrap: the AttributeList wrapper. What remains is records.
+    let inner = sequence_body(payload).ok_or("SDP payload is not an AttributeList")?;
     let mut payload = inner;
     let mut records = Vec::new();
     while !payload.is_empty() {
         let body = sequence_body(payload).ok_or("invalid SDP record sequence")?;
         let consumed = payload.len() - body.len();
-        records.push(
-            SdpServiceRecord::parse_attribute_list(body).map_err(|e| e.to_string())?,
-        );
+        records.push(SdpServiceRecord::parse_attribute_list(body).map_err(|e| e.to_string())?);
         payload = &payload[consumed..];
     }
     Ok(records)
