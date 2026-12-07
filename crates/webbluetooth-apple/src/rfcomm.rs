@@ -761,24 +761,33 @@ unsafe fn channel_from_records(device: &Retained) -> Option<u8> {
         if uuid_cls.is_null() {
             return None;
         }
-        let candidates = [
+        // `+uuidWithBytes:`/`+uuid16:` return autoreleased objects, so they are
+        // retained for the search. The earlier version used them unretained and
+        // the process died with SIGSEGV at address 0x0 inside
+        // `-[IOBluetoothDevice getServiceRecordForUUID:]` — the crash report's
+        // faulting thread was this function. Whether the freed object was the
+        // UUID or something it pulled in, holding it for the duration removes the
+        // lifetime question entirely.
+        let candidates: Vec<Retained> = [
             crate::msg_send![
                 uuid_cls,
                 uuidWithBytes: P2P_RFCOMM_UUID_BYTES.as_ptr() as *const core::ffi::c_void,
                 length: 16u32
             ],
             crate::msg_send_t![Id; uuid_cls, uuid16: 0x1101u16],
-        ];
+        ]
+        .into_iter()
+        .filter_map(|uuid| Retained::retain(uuid))
+        .collect();
+
         for uuid in candidates {
-            if uuid.is_null() {
-                continue;
-            }
-            let record: Id = crate::msg_send![device.as_ptr(), getServiceRecordForUUID: uuid];
+            let record: Id = crate::msg_send![device.as_ptr(), getServiceRecordForUUID: uuid.as_ptr()];
             if record.is_null() {
                 continue;
             }
+            let record = Retained::retain(record)?;
             let mut channel: u8 = 0;
-            let rc = crate::msg_send_t![i32; record, getRFCOMMChannelID: &mut channel as *mut u8];
+            let rc = crate::msg_send_t![i32; record.as_ptr(), getRFCOMMChannelID: &mut channel as *mut u8];
             if rc == IO_RETURN_SUCCESS && channel != 0 {
                 return Some(channel);
             }
