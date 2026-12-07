@@ -160,26 +160,52 @@ fn response_payload(response: &[u8], transaction: u16) -> Result<(&[u8], Vec<u8>
     ))
 }
 
-fn parse_records(mut payload: &[u8]) -> Result<Vec<SdpServiceRecord>, String> {
+/// Parse the `AttributeList` payload of a ServiceSearchAttributeResponse.
+///
+/// The payload is the value of attribute `0x0200` (`AttributeList`), i.e. a
+/// **DataElementSequence that wraps the records**, not the records themselves
+/// back-to-back. Treating the wrapper as a record is what produced
+/// "unsupported SDP record length": the first element is the sequence header
+/// (`35 39` → length 57), and its first byte was being read as a length
+/// descriptor.
+fn parse_records(payload: &[u8]) -> Result<Vec<SdpServiceRecord>, String> {
+    let inner = sequence_body(payload).unwrap_or(payload);
+    let mut payload = inner;
     let mut records = Vec::new();
     while !payload.is_empty() {
-        if payload.len() < 2 || payload[0] != 0x35 {
-            return Err("invalid SDP record sequence".into());
-        }
-        let length = match payload[1] {
-            n @ 0..=4 => 1usize << n,
-            5 => payload.get(2).copied().ok_or("truncated SDP record")? as usize,
-            _ => return Err("unsupported SDP record length".into()),
-        };
-        let header = if payload[1] <= 4 { 2 } else { 3 };
-        if payload.len() < header + length {
-            return Err("truncated SDP record data".into());
-        }
+        let body = sequence_body(payload).ok_or("invalid SDP record sequence")?;
+        let consumed = payload.len() - body.len();
         records.push(
-            SdpServiceRecord::parse_attribute_list(&payload[header..header + length])
-                .map_err(|e| e.to_string())?,
+            SdpServiceRecord::parse_attribute_list(body).map_err(|e| e.to_string())?,
         );
-        payload = &payload[header + length..];
+        payload = &payload[consumed..];
     }
     Ok(records)
+}
+
+/// If `bytes` starts with a DataElementSequence header (`0x35`), return the
+/// sequence's contents. `None` when it does not start with one.
+fn sequence_body(bytes: &[u8]) -> Option<&[u8]> {
+    if bytes.len() < 2 || bytes[0] != 0x35 {
+        return None;
+    }
+    let (length, header) = match bytes[1] {
+        n @ 0..=4 => (1usize << n, 2usize),
+        5 => (bytes.get(2).copied()? as usize, 3usize),
+        6 => (
+            u16::from_be_bytes([*bytes.get(2)?, *bytes.get(3)?]) as usize,
+            4usize,
+        ),
+        7 => (
+            u32::from_be_bytes([
+                *bytes.get(2)?,
+                *bytes.get(3)?,
+                *bytes.get(4)?,
+                *bytes.get(5)?,
+            ]) as usize,
+            6usize,
+        ),
+        _ => return None,
+    };
+    bytes.get(header..header + length)
 }
