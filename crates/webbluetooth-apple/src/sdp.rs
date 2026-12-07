@@ -33,17 +33,17 @@ use crate::objc::{self, require_class, Id, Retained};
 /// IOBluetooth to report). Under a UUID bluetoothd does not claim, the channel
 /// falls through to the IOBluetooth listener instead.
 ///
-/// The service class carries the stock SPP UUID **and** the private P2P one.
+/// The class `<data>` blobs are base64 of the raw 16-byte little-endian
+/// **Bluetooth wire order** of the UUID, not the textual field order: the
+/// service class for B7A3F9C5-… is `Ti1ahpx7HQ5vWks9t6P5xQ==`. Encoding the
+/// textual bytes instead yields a different UUID (`bba3f9c5-…`), which no
+/// dialer knows; that mistake was measured here, not assumed.
 ///
-/// A dial of the stock UUID is what bluetoothd's `SerialPortProfile` claims, so
-/// the record is findable the way every other peer expects; the private UUID is
-/// what the agent's dialer asks for, and it is the class bluetoothd does not
-/// claim, so the channel is left to the IOBluetooth listener. Both classes in
-/// one record mean one channel for both dial styles.
-///
-/// `u6P5xU4tWoacex0Ob1pLPQ==` is the raw 128-bit bytes of
-/// B7A3F9C5-4E2D-5A86-9C7B-1D0E6F5A4B3D, the custom service id the agent
-/// advertises for its SPP plane.
+/// `EQE=` is the stock SPP class `1101`. Both classes are listed: a dial of
+/// the stock UUID is what bluetoothd's `SerialPortProfile` claims, so the
+/// record stays findable the way every other peer expects, and the private
+/// class is the one bluetoothd does not claim, so the channel is left to the
+/// IOBluetooth listener. One record means one channel for both dial styles.
 /// A Serial Port Profile record as an Apple service dictionary (XML plist).
 ///
 /// UUIDs and fixed-size integers are raw base64 `<data>` blobs, not strings: this
@@ -62,7 +62,7 @@ const SPP_RECORD_PLIST: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 		EQE=
 		</data>
 		<data>
-		u6P5xU4tWoacex0Ob1pLPQ==
+		Ti1ahpx7HQ5vWks9t6P5xQ==
 		</data>
 	</array>
 	<key>0004 - ProtocolDescriptorList</key>

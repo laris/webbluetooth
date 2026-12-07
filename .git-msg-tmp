@@ -1,7 +1,6 @@
-Publish both service classes in one record
+Encode the service class UUID in wire order
 
-A record under the private id alone is not found by the dialer's stock
-SPP query, and a record under stock SPP alone is claimed by bluetoothd's
-own SerialPortProfile. Listing both classes on one record keeps the
-service discoverable either way while the private class is what the
-application's dialer asks for.
+The record's <data> blobs hold the UUID's 16 bytes in Bluetooth wire order
+(little-endian per field), not the textual field order. The private class
+was encoded from its text, which published bba3f9c5-... instead of
+b7a3f9c5-..., so no dialer asking for our id ever matched the record.
