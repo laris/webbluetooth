@@ -85,11 +85,11 @@ pub fn publish(service_uuid: &str, name: &str) -> webbluetooth_core::Result<Publ
         if cls.is_null() {
             return Err(Error::Network("IOBluetoothSDPDataElement is unavailable".into()));
         }
-        // kBluetoothSDPDataElementTypeUnsignedInt = 1, size 1 byte. The
-        // dictionary form is what the framework's encoder accepts for this one
-        // (aio-rfcomm's served record uses exactly `DataElementType: 1,
-        // DataElementSize: 1, DataElementValue: <channel>`).
-        let e: Id = crate::msg_send![cls, dataElementWithType: 1u32, sizeDescriptor: 1u32, value: u64::from(channel)];
+        // `+withElementValue:` is the documented way to build an element, and the
+        // header recommends it over `+withType:…` precisely because the latter
+        // does no error checking. An `NSNumber` becomes an unsigned integer.
+        let number: Id = crate::msg_send![require_class(c"NSNumber"), numberWithUnsignedChar: channel];
+        let e: Id = crate::msg_send![cls, withElementValue: number];
         Retained::retain(e).ok_or_else(|| Error::Network("could not build the channel element".into()))?
     };
 

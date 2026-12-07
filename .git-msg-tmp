@@ -1,4 +1,6 @@
-sdp: log each construction step
+Build the channel element with withElementValue:
 
-Temporary diagnostics: the object-graph build aborts the listener thread
-with an Objective-C exception and the log does not say which call.
+dataElementWithType:sizeDescriptor:value: does not exist on
+IOBluetoothSDPDataElement; the message was unrecognised and the raised
+Objective-C exception aborted the listener thread. The header names
++withElementValue: as the supported constructor, so pass an NSNumber.
