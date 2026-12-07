@@ -120,12 +120,16 @@ pub fn publish(service_uuid: &str, name: &str) -> webbluetooth_core::Result<Publ
             crate::msg_send_void![d, setObject: value, forKey: key_str("DataElementValue")];
             d
         };
-        let uuid_bytes = |uuid: Id| -> Retained {
+        let uuid_bytes = |uuid: Id| -> Option<Retained> {
             // IOBluetoothSDPUUID is an NSData subclass, so its own bytes are the
             // element value in the order the encoder expects.
-            let v: Id = crate::msg_send![uuid, data];
-            tracing::info!(data_null = v.is_null(), "sdp: uuid bytes taken");
-            Retained::retain(v).expect("IOBluetoothSDPUUID.data returns data")
+            match unsafe { objc::catching(|| crate::msg_send![uuid, data]) } {
+                Ok(v) => Retained::retain(v),
+                Err((name, reason)) => {
+                    tracing::warn!(%name, %reason, "sdp: reading the uuid bytes raised");
+                    None
+                }
+            }
         };
         let data_array = |values: &[Retained]| -> Id {
             let arr: Id = crate::msg_send![array_cls, array];
@@ -135,8 +139,18 @@ pub fn publish(service_uuid: &str, name: &str) -> webbluetooth_core::Result<Publ
             arr
         };
 
+        let assert = |cond: bool, what: &str| -> Result<(), webbluetooth_core::Error> {
+            if cond {
+                Ok(())
+            } else {
+                Err(webbluetooth_core::Error::Network(format!("sdp: {what} failed")))
+            }
+        };
         let spp_bytes = uuid_bytes(class_ptrs[0].cast());
         let p2p_bytes = uuid_bytes(class_ptrs[1].cast());
+        assert(spp_bytes.is_some(), "encoding the SPP class")?;
+        assert(p2p_bytes.is_some(), "encoding the private class")?;
+        let (spp_bytes, p2p_bytes) = (spp_bytes.unwrap(), p2p_bytes.unwrap());
         tracing::info!(
             spp_len = crate::msg_send_t![usize; spp_bytes.as_ptr(), length],
             p2p_len = crate::msg_send_t![usize; p2p_bytes.as_ptr(), length],
@@ -146,6 +160,9 @@ pub fn publish(service_uuid: &str, name: &str) -> webbluetooth_core::Result<Publ
 
         let l2cap_bytes = uuid_bytes(l2cap.as_ptr());
         let rfcomm_bytes = uuid_bytes(rfcomm.as_ptr());
+        assert(l2cap_bytes.is_some(), "encoding the L2CAP protocol")?;
+        assert(rfcomm_bytes.is_some(), "encoding the RFCOMM protocol")?;
+        let (l2cap_bytes, rfcomm_bytes) = (l2cap_bytes.unwrap(), rfcomm_bytes.unwrap());
         let l2cap_layer = data_array(&[l2cap_bytes]);
         let rfcomm_layer: Id = crate::msg_send![array_cls, array];
         crate::msg_send_void![rfcomm_layer, addObject: attribute(rfcomm_bytes.as_ptr())];

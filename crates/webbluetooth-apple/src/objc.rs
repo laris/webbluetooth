@@ -44,6 +44,67 @@ unsafe extern "C" {
 
 const RTLD_DEFAULT: *mut c_void = -2isize as *mut c_void;
 
+// Objective-C exception handling, for diagnosing a message the framework raises
+// instead of answering. Objective-C exceptions are not Rust panics: an uncaught
+// one unwinds through Rust frames and aborts the process.
+
+/// The `NSException` state the runtime's try-enter fills in.
+#[repr(C)]
+pub struct ObjcTryContext {
+    /// `jmp_buf`, larger than any platform's require.
+    pub state: [u64; 32],
+    /// The `NSException` the handler caught, once it has.
+    pub exception: Id,
+}
+
+unsafe extern "C" {
+    fn _setjmp(env: *mut c_void) -> i32;
+    fn objc_exception_try_enter(ctx: *mut ObjcTryContext);
+    fn objc_exception_try_exit(ctx: *mut ObjcTryContext);
+    fn objc_exception_extract(ctx: *mut ObjcTryContext) -> Id;
+}
+
+/// Run `f`, returning the Objective-C exception it raised instead of aborting.
+///
+/// # Safety
+/// The handler runs on the same stack, so no Rust destructor is skipped; `f`
+/// must still be safe to abandon part-way with a foreign exception pending.
+pub unsafe fn catching<F, T>(f: F) -> Result<T, (String, String)>
+where
+    F: FnOnce() -> T,
+{
+    let mut ctx = ObjcTryContext {
+        state: [0; 32],
+        exception: core::ptr::null_mut(),
+    };
+    let ctx = &mut ctx as *mut ObjcTryContext;
+    unsafe { objc_exception_try_enter(ctx) };
+    if unsafe { _setjmp(ctx.cast()) } == 0 {
+        let value = f();
+        unsafe { objc_exception_try_exit(ctx) };
+        return Ok(value);
+    }
+    // Caught. Report it, and let the runtime finish the unwind bookkeeping the
+    // way a language-level @finally would.
+    let thrown = unsafe { objc_exception_extract(ctx) };
+    unsafe { objc_exception_try_exit(ctx) };
+    let mut name = String::from("<unknown>");
+    let mut reason = String::from("<none>");
+    if !thrown.is_null() {
+        unsafe {
+            let n: Id = crate::msg_send![thrown, name];
+            let r: Id = crate::msg_send![thrown, reason];
+            if let Some(s) = to_string(n) {
+                name = s;
+            }
+            if let Some(s) = to_string(r) {
+                reason = s;
+            }
+        }
+    }
+    Err((name, reason))
+}
+
 /// Register (or look up) a selector.
 #[inline]
 pub fn sel(name: &CStr) -> Sel {
