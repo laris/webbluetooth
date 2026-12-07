@@ -1,9 +1,0 @@
-Send getChannelID, not getID, on an inbound channel
-
-IOBluetoothRFCOMMChannel has no getID. The channel-open callback fired and
-then raised doesNotRecognizeSelector, which aborts the process and drops
-the link — the crash on every inbound dial, and the reason the callback
-never appeared to work.
-
-Measured against the SDK header: getChannelID, isIncoming, getDevice,
-writeSync:length:, isOpen and closeChannel are the real selectors.

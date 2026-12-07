@@ -57,3 +57,4 @@ xcuserdata/
 # and examples, and current cargo guidance is to commit the lockfile even for
 # libraries: it is what makes `./scripts/check.sh` and a release build
 # reproduce the dependency versions they were verified against.
+.git-msg-tmp
