@@ -33,6 +33,7 @@ webbluetooth-core = { path = "../webbluetooth-core", version = "0.0.5" }
 futures-core      = "0.3"
 futures-channel   = { version = "0.3", features = ["std"] }
 futures-util      = { version = "0.3", default-features = false, features = ["std", "async-await"] }
+tracing           = "0.1"
 
 [dev-dependencies]
 futures-executor = "0.3"

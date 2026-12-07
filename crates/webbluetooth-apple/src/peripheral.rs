@@ -426,6 +426,7 @@ unsafe extern "C" fn did_receive_read(this: Id, _cmd: *const c_void, _mgr: Id, r
     let Some(request) = (unsafe { Retained::retain(request) }) else {
         return;
     };
+    tracing::debug!("peripheral delegate: didReceiveReadRequest");
     emit(this, PeripheralEvent::ReadRequest { request });
 }
 
@@ -435,6 +436,7 @@ unsafe extern "C" fn did_receive_writes(this: Id, _cmd: *const c_void, _mgr: Id,
             .into_iter()
             .flatten()
             .collect();
+        tracing::debug!(n = requests.len(), "peripheral delegate: didReceiveWriteRequests");
         if requests.is_empty() {
             return;
         }

@@ -413,6 +413,8 @@ pub use restoration::Restoration;
     )
 ))]
 pub use rfcomm::RfcommChannel;
+#[cfg(all(feature = "rfcomm", target_os = "macos"))]
+pub use webbluetooth_apple::rfcomm_listener::{InboundChannel as MacInboundChannel, Listener as MacRfcommListener};
 #[cfg(all(feature = "rfcomm", target_os = "linux"))]
 pub use rfcomm::RfcommListener;
 #[cfg(all(feature = "rfcomm", target_os = "android"))]
@@ -525,9 +527,41 @@ impl Bluetooth {
     /// }
     /// # Ok(()) }
     /// ```
+    /// Open an RFCOMM stream to a Bluetooth address, discovering the server
+    /// channel over SDP.
+    ///
+    /// A peer that publishes its own SPP record chooses the channel number, so
+    /// a fixed one fails with `kIOReturnNotFound` (0x391, measured against a
+    /// Windows `RfcommServiceProvider` advertising on its own channel while we
+    /// dialled 25).
+    #[cfg(all(feature = "rfcomm", target_os = "macos"))]
+    pub async fn open_rfcomm_channel_discovered(&self, address: &str) -> Result<RfcommChannel> {
+        rfcomm::open_macos_discovered(address).await
+    }
+
     #[cfg(all(feature = "rfcomm", target_os = "macos"))]
     pub async fn open_rfcomm_channel(&self, address: &str, channel: u8) -> Result<RfcommChannel> {
         rfcomm::open_macos_address(address, channel).await
+    }
+
+    /// Accept inbound RFCOMM channels on a server channel number.
+    ///
+    /// macOS publishes no SDP record, so the peer has to dial this number
+    /// explicitly. Accepted channels are delivered on `sink`.
+    #[cfg(all(feature = "rfcomm", target_os = "macos"))]
+    pub fn listen_rfcomm_service_macos(
+        &self,
+        channel: u8,
+        sink: std::sync::mpsc::Sender<MacInboundChannel>,
+    ) -> Result<MacRfcommListener> {
+        webbluetooth_apple::rfcomm_listener::listen(channel, sink)
+            .map_err(|e| Error::Network(e.to_string()))
+    }
+
+    /// Wrap an accepted inbound channel into the portable async channel.
+    #[cfg(all(feature = "rfcomm", target_os = "macos"))]
+    pub fn adopt_inbound_rfcomm(&self, inbound: MacInboundChannel) -> RfcommChannel {
+        webbluetooth_apple::rfcomm::adopt_inbound(inbound)
     }
 
     /// Open an RFCOMM stream to a Bluetooth address (`"AA:BB:CC:DD:EE:FF"`) on a server

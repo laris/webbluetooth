@@ -97,6 +97,9 @@ const OPEN_TIMEOUT: Duration = Duration::from_secs(2);
 /// How long one turn of the pump's run loop lasts when nothing happens. Also
 /// the longest a queued write waits if it lands between two turns.
 const TICK_SECONDS: f64 = 0.05;
+/// `CFRunLoopRunInMode` returns 1 when no sources remain; it must not be polled
+/// in a tight loop.
+const RUN_FINISHED: i32 = 1;
 /// What a write is split into when the channel reports no MTU.
 const FALLBACK_MTU: u16 = 127;
 
@@ -362,6 +365,8 @@ type Opened = oneshot::Sender<Result<String, String>>;
 enum Source {
     /// Looked up by IOBluetooth, on the pump thread.
     Target(Target),
+    /// An already-open inbound channel (the peer dialled us).
+    Inbound { channel: Retained, peer: String },
     /// Handed in ready-made: the seam the mock device in the tests uses.
     #[cfg(test)]
     Device(Retained),
@@ -385,16 +390,6 @@ unsafe fn run_pump(pump: &Arc<Pump>, source: Source, opened: Opened) {
     let fail = |opened: Opened, message: String| {
         pump.finish(Closed::Error(message.clone()));
         let _ = opened.send(Err(message));
-    };
-
-    let found = match source {
-        Source::Target(target) => unsafe { find_device(&target) },
-        #[cfg(test)]
-        Source::Device(device) => Ok(device),
-    };
-    let device = match found {
-        Ok(device) => device,
-        Err(message) => return fail(opened, message),
     };
 
     // A delegate object per channel, so the callbacks can find this pump.
@@ -423,7 +418,29 @@ unsafe fn run_pump(pump: &Arc<Pump>, source: Source, opened: Opened) {
     pump.runloop
         .store(unsafe { CFRunLoopGetCurrent() }, Ordering::Release);
 
-    let channel = unsafe { open_channel(pump, &device, &delegate, opened) };
+    let channel = match &source {
+        Source::Inbound { channel, peer } => {
+            // Already open: the notification fires only once the channel is up,
+            // so there is nothing to wait for. Attach the delegate so data
+            // callbacks reach this pump, then report the peer.
+            unsafe { crate::msg_send_void![channel.as_ptr(), setDelegate: delegate.as_ptr()] };
+            let _ = opened.send(Ok(peer.clone()));
+            Some(channel.clone())
+        }
+        _ => {
+            let found = match source {
+                Source::Target(target) => unsafe { find_device(&target) },
+                #[cfg(test)]
+                Source::Device(device) => Ok(device),
+                Source::Inbound { .. } => unreachable!("handled above"),
+            };
+            let device = match found {
+                Ok(device) => device,
+                Err(message) => return fail(opened, message),
+            };
+            unsafe { open_channel(pump, &device, &delegate, opened) }
+        }
+    };
     if let Some(channel) = &channel {
         unsafe {
             while !pump.stop.load(Ordering::Acquire) {
@@ -569,14 +586,151 @@ unsafe fn open_channel(
     }
 }
 
-/// `kCFRunLoopRunFinished`: the run loop had no sources or timers to wait on.
-const RUN_FINISHED: i32 = 1;
-
-/// Open an RFCOMM stream to `target` on a server channel.
-///
-/// Resolves once the channel is open. The device must already be paired.
 pub async fn open(target: Target, channel: u8) -> webbluetooth_core::Result<RfcommChannel> {
     open_source(Source::Target(target), channel).await
+}
+
+/// Dial an RFCOMM channel, discovering it over SDP when `channel` is 0.
+///
+/// macOS's `openRFCOMMChannelSync` needs a channel number, but a peer that
+/// publishes its own SPP record (Windows via `RfcommServiceProvider`) picks the
+/// number itself; dialling a fixed one fails with `kIOReturnNotFound` (0x391).
+/// `performSDPQuery` + `getServiceRecordForUUID` answers the real number.
+pub async fn open_discovered(target: Target, channel: u8) -> webbluetooth_core::Result<RfcommChannel> {
+    if channel == 0 {
+        let channel = sdp_channel(target).await?;
+        open(Target::Address(channel.0), channel.1).await
+    } else {
+        open(target, channel).await
+    }
+}
+
+/// Ask the peer for the RFCOMM channel its SPP service uses, returning the
+/// address to dial alongside it.
+async fn sdp_channel(target: Target) -> webbluetooth_core::Result<(String, u8)> {
+    use webbluetooth_core::Error;
+
+    let (addr, by_name) = match target {
+        Target::Address(a) => (a, false),
+        Target::Name(n) => (n, true),
+    };
+    let (tx, rx) = oneshot::channel();
+    let name = addr.clone();
+    std::thread::Builder::new()
+        .name("webbluetooth-sdp".into())
+        .spawn(move || {
+            let _pool = objc::AutoreleasePool::new();
+            let target = if by_name {
+                Target::Name(name)
+            } else {
+                Target::Address(name)
+            };
+            let out = unsafe { sdp_channel_blocking(&target) };
+            let _ = tx.send(out);
+            // SDP completes on a run loop; keep this one turning while the
+            // channel open that follows runs on its own thread.
+            loop {
+                unsafe { CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.05, true) };
+            }
+        })
+        .map_err(|e| Error::Network(format!("could not start the SDP thread: {e}")))?;
+
+    match rx.await {
+        Ok(Ok(ch)) => Ok((addr, ch)),
+        Ok(Err(e)) => Err(Error::Network(e)),
+        Err(_) => Err(Error::Network(format!("SDP query for {addr} stopped"))),
+    }
+}
+
+/// How long to wait for an SDP reply before giving up.
+const SDP_TIMEOUT: Duration = Duration::from_secs(10);
+
+unsafe fn sdp_channel_blocking(target: &Target) -> Result<u8, String> {
+    let device = unsafe { find_device(target)? };
+
+    let rc = unsafe { crate::msg_send_t![i32; device.as_ptr(), performSDPQuery: NIL] };
+    if rc != IO_RETURN_SUCCESS {
+        // Already-cached results still answer below, so this is not fatal.
+        tracing::debug!(rc = format!("{rc:#x}"), "performSDPQuery did not start cleanly");
+    }
+
+    let deadline = Instant::now() + SDP_TIMEOUT;
+    loop {
+        if let Some(ch) = unsafe { spp_channel_from_records(&device) } {
+            return Ok(ch);
+        }
+        if Instant::now() >= deadline {
+            return Err("SDP query produced no SPP record".into());
+        }
+        unsafe { CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.05, true) };
+    }
+}
+
+/// Find the SPP service record on `device` and read its RFCOMM channel.
+unsafe fn spp_channel_from_records(device: &Retained) -> Option<u8> {
+    unsafe {
+        let uuid_cls = require_class(c"IOBluetoothSDPUUID");
+        if uuid_cls.is_null() {
+            return None;
+        }
+        // +uuid16: — SPP is 0x1101.
+        let spp: Id = crate::msg_send_t![Id; uuid_cls, uuid16: 0x1101u16];
+        if spp.is_null() {
+            return None;
+        }
+        let record: Id = crate::msg_send![device.as_ptr(), getServiceRecordForUUID: spp];
+        if record.is_null() {
+            return None;
+        }
+        let mut channel: u8 = 0;
+        let rc: i32 = crate::msg_send_t![i32; record, getRFCOMMChannelID: &mut channel as *mut u8];
+        (rc == 0 && channel != 0).then_some(channel)
+    }
+}
+
+/// Adopt an already-open inbound channel (from [`crate::rfcomm_listener`]) into
+/// the portable async wrapper. The pump is spawned here; the caller only has to
+/// consume the returned channel.
+pub fn adopt_inbound(inbound: crate::rfcomm_listener::InboundChannel) -> RfcommChannel {
+    let crate::rfcomm_listener::InboundChannel { channel, peer } = inbound;
+    let channel_id = channel_ref_id(&channel);
+    let (channel_sink, sink, incoming) = webbluetooth_core::l2cap::sink();
+    let pump = Arc::new(Pump {
+        channel_id,
+        outgoing: Mutex::new(VecDeque::new()),
+        sink: channel_sink,
+        closed: Mutex::new(None),
+        stop: AtomicBool::new(false),
+        // Already open: the notification fires only after the channel is up.
+        open_status: Mutex::new(Some(IO_RETURN_SUCCESS as i32)),
+        mtu: AtomicU16::new(FALLBACK_MTU),
+        runloop: AtomicPtr::new(std::ptr::null_mut()),
+    });
+    let (opened_tx, _opened_rx) = oneshot::channel();
+    let source = Source::Inbound {
+        channel,
+        peer: peer.clone(),
+    };
+    if spawn_pump(pump.clone(), source, opened_tx).is_err() {
+        pump.finish(Closed::Error("could not start the RFCOMM pump".into()));
+    }
+    RfcommChannel::new(
+        Channel {
+            channel: channel_id,
+            peer,
+            pump,
+        },
+        sink,
+        incoming,
+    )
+}
+
+/// The channel id of an `IOBluetoothRFCOMMChannel`.
+fn channel_ref_id(channel: &Retained) -> u8 {
+    unsafe {
+        let id: u8 = crate::msg_send_t![u8; channel.as_ptr(), getID];
+        id
+    }
 }
 
 async fn open_source(source: Source, channel: u8) -> webbluetooth_core::Result<RfcommChannel> {

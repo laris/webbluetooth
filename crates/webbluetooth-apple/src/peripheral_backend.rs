@@ -389,11 +389,14 @@ impl Inner {
             }
 
             PeripheralEvent::WriteRequests { requests } => {
+                tracing::debug!(n = requests.len(), "sink: WriteRequests event received");
                 let Some(first) = requests.first().cloned() else {
+                    tracing::debug!("sink: no requests in batch");
                     return;
                 };
                 let central = unsafe { Retained::retain(sys::request_central(first.as_ptr())) };
                 let Some(central) = central.map(|c| self.wrap_central(c)) else {
+                    tracing::debug!("sink: wrap_central failed");
                     return;
                 };
 
@@ -480,11 +483,16 @@ impl Inner {
 
     fn send(&self, request: Request) {
         let tx = self.requests.lock().unwrap().clone();
-        if let Some(tx) = tx {
-            if tx.send(request).is_err() {
-                // The consumer is gone; stop trying.
-                *self.requests.lock().unwrap() = None;
+        match tx {
+            Some(tx) => {
+                if tx.send(request).is_err() {
+                    tracing::warn!("sink: request channel closed; dropping producer");
+                    *self.requests.lock().unwrap() = None;
+                } else {
+                    tracing::debug!("sink: request queued");
+                }
             }
+            None => tracing::warn!("sink: no request channel attached; request dropped"),
         }
     }
 

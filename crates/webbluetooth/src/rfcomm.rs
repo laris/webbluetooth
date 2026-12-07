@@ -82,6 +82,13 @@ pub(crate) async fn open_macos_address(address: &str, channel: u8) -> crate::Res
     open(Target::Address(address.to_owned()), channel).await
 }
 
+/// Open an RFCOMM channel whose number is discovered over SDP.
+#[cfg(target_os = "macos")]
+pub(crate) async fn open_macos_discovered(address: &str) -> crate::Result<RfcommChannel> {
+    use webbluetooth_apple::rfcomm::{open_discovered, Target};
+    open_discovered(Target::Address(address.to_owned()), 0).await
+}
+
 #[cfg(target_os = "macos")]
 pub(crate) async fn open_macos_name(name: &str, channel: u8) -> crate::Result<RfcommChannel> {
     use webbluetooth_apple::rfcomm::{open, Target};

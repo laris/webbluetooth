@@ -72,6 +72,10 @@ pub mod peripheral;
 /// RFCOMM over IOBluetooth. **macOS only**, behind `rfcomm`.
 #[cfg(all(target_os = "macos", feature = "rfcomm"))]
 pub mod rfcomm;
+#[cfg(all(target_os = "macos", feature = "rfcomm"))]
+pub mod rfcomm_listener;
+#[cfg(all(target_os = "macos", feature = "rfcomm"))]
+pub mod sdp;
 
 use std::sync::Arc;
 
