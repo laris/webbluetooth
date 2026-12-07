@@ -38,7 +38,7 @@ const SPP_RECORD_PLIST: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 	<key>0001 - ServiceClassIDList</key>
 	<array>
 		<data>
-		EQE=
+		t6P5xU4tWoacex0Ob1pLPA==
 		</data>
 	</array>
 	<key>0004 - ProtocolDescriptorList</key>
