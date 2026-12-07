@@ -181,29 +181,83 @@ fn parse_records(payload: &[u8]) -> Result<Vec<SdpServiceRecord>, String> {
     Ok(records)
 }
 
-/// If `bytes` starts with a DataElementSequence header (`0x35`), return the
-/// sequence's contents. `None` when it does not start with one.
+/// If `bytes` starts with a DataElementSequence (`0x35`), return the sequence's
+/// contents. `None` when it does not start with one.
+///
+/// The size descriptor lives in the **header byte's low three bits**, not in the
+/// byte after it. `0x35` is type 6 (sequence) with descriptor 5, which means
+/// "the next byte is the length" — so `35 39` is a sequence of 57 bytes. Reading
+/// `0x39` as if it were a descriptor was the error.
 fn sequence_body(bytes: &[u8]) -> Option<&[u8]> {
-    if bytes.len() < 2 || bytes[0] != 0x35 {
+    let header = *bytes.first()?;
+    if header != 0x35 {
         return None;
     }
-    let (length, header) = match bytes[1] {
-        n @ 0..=4 => (1usize << n, 2usize),
-        5 => (bytes.get(2).copied()? as usize, 3usize),
-        6 => (
-            u16::from_be_bytes([*bytes.get(2)?, *bytes.get(3)?]) as usize,
-            4usize,
-        ),
+    let (length, header_len) = match header & 7 {
+        // Descriptor 5: the next byte is the length. This is the form SDP
+        // actually uses for sequences (`35 <len>`), including this payload.
+        5 => (*bytes.get(1)? as usize, 2usize),
+        6 => (u16::from_be_bytes([*bytes.get(1)?, *bytes.get(2)?]) as usize, 3),
         7 => (
             u32::from_be_bytes([
+                *bytes.get(1)?,
                 *bytes.get(2)?,
                 *bytes.get(3)?,
                 *bytes.get(4)?,
-                *bytes.get(5)?,
             ]) as usize,
-            6usize,
+            5,
         ),
+        // 0..=4 describe fixed element sizes, not sequence lengths.
         _ => return None,
     };
-    bytes.get(header..header + length)
+    bytes.get(header_len..header_len + length)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A real `AttributeList` from a Windows peer, captured over the air:
+    ///
+    /// ```text
+    /// 35 39                                    AttributeList, 0x39 = 57 bytes
+    ///   35 37                                  record, 0x37 = 55 bytes
+    ///     09 0000                              attribute id 0x0000 (UInt16)
+    ///     0A 0000 001E                         ServiceRecordHandle = 0x1E
+    ///     09 0001  35 11 1C <16-byte UUID>     ServiceClassIDList (SPP)
+    ///     ...
+    /// ```
+    const WINDOWS_ATTRIBUTE_LIST: &[u8] = &[
+        0x35, 0x39, 0x35, 0x37, 0x09, 0x00, 0x00, 0x0a, 0x00, 0x01, 0x00, 0x1e, 0x09, 0x00, 0x01,
+        0x35, 0x11, 0x1c, 0x00, 0x00, 0x11, 0x01, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0x80,
+        0x5f, 0x9b, 0x34, 0xfb, 0x09, 0x00, 0x04, 0x35, 0x0c, 0x35, 0x03, 0x19, 0x01, 0x00, 0x35,
+        0x05, 0x19, 0x00, 0x03, 0x08, 0x04, 0x09, 0x00, 0x05, 0x35, 0x03, 0x19, 0x10, 0x02,
+    ];
+
+    #[test]
+    fn sequence_body_reads_the_length_from_the_header_descriptor() {
+        // 0x35 is type 6 with descriptor 5: the next byte is the length.
+        let body = sequence_body(WINDOWS_ATTRIBUTE_LIST).expect("an AttributeList");
+        assert_eq!(body.len(), 0x39);
+        assert_eq!(body[0], 0x35, "the body starts with the record sequence");
+    }
+
+    #[test]
+    fn parses_a_windows_attribute_list_into_one_record() {
+        let records = parse_records(WINDOWS_ATTRIBUTE_LIST).expect("parse");
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].get(0x0000).is_some(), true, "ServiceRecordHandle");
+        let classes = records[0].service_class_uuids();
+        assert_eq!(
+            classes.iter().map(|u| u.as_str().to_string()).collect::<Vec<_>>(),
+            vec!["00001101-0000-1000-8000-00805f9b34fb".to_string()],
+            "SPP in the ServiceClassIDList"
+        );
+    }
+
+    #[test]
+    fn rfcomm_channel_is_read_out_of_the_protocol_descriptor_list() {
+        let records = parse_records(WINDOWS_ATTRIBUTE_LIST).expect("parse");
+        assert_eq!(records[0].rfcomm_channel(), Some(4));
+    }
 }
