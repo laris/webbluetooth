@@ -118,7 +118,11 @@ unsafe extern "C" fn on_channel_opened(this: Id, _cmd: *const c_void, _note: Id,
         let i: u8 = crate::msg_send_t![u8; channel.as_ptr(), getID];
         i
     };
-    tracing::info!(%peer, channel = id, "inbound RFCOMM channel notification");
+    let incoming = unsafe {
+        let b: bool = crate::msg_send_t![bool; channel.as_ptr(), isIncoming];
+        b
+    };
+    tracing::info!(%peer, channel = id, incoming, "inbound RFCOMM channel notification");
     let _ = sink.send(InboundChannel { channel, peer });
 }
 
@@ -219,7 +223,14 @@ pub fn listen(
             cls,
             registerForChannelOpenNotifications: object.as_ptr(),
             selector: selector,
-            withChannelID: u16::from(channel),
+            // 0 = any channel. The SDP record fixes the channel the peer should
+            // dial, but asking for that exact ID means a peer that dials a
+            // different (or BlueZ-assigned) channel is silently ignored, and the
+            // callback never fires. Watching every incoming channel and checking
+            // `isIncoming` in the callback is what the header's own guidance
+            // describes ("withChannelID: 0 may be passed in" when the number
+            // does not matter).
+            withChannelID: 0u16,
             direction: DIRECTION_INCOMING
         ];
         match Retained::retain(n) {
